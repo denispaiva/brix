@@ -13,7 +13,15 @@ const { flags, positional } = parseFlags(process.argv.slice(2));
 const [command, subCommand] = positional;
 const config = loadConfig(process.cwd());
 
-if (command === 'tool' && subCommand === 'score') {
+if (command === 'image' && subCommand === 'intake') {
+  // Contrato propio y flags repetibles: reenvía la cola cruda posterior a
+  // "image intake" para no perder bindings --secret.
+  const { runImageIntakeCli } = await import('../image-intake/cli.mjs');
+  const code = await runImageIntakeCli(process.argv.slice(4), {
+    cwd: process.cwd(),
+  });
+  if (code) process.exit(code);
+} else if (command === 'tool' && subCommand === 'score') {
   // Motor del Scoring Skill (registro de decisión 0003): reexports/decide, no un
   // solo paquete por línea de comandos — ya no invoca a Gemini como subproceso, sino
   // el mismo motor que /tool usa dentro de blends. `positional` corta en tres (comando,
@@ -67,6 +75,11 @@ if (command === 'tool' && subCommand === 'score') {
 🔨 Brix CLI — Vibe Coding Governance OS (v0.1.0)
 
 Comandos disponibles:
+  brix image intake --input <imagen> --purpose <texto> --driver <ruta>
+      [--fields <a,b,c>] [--driver-config <json>]
+      [--secret <nombre=VARIABLE_ENTORNO>] [--context-stage pre_attach|post_attach|unknown]
+      [--format markdown|json] [--out <ruta>] [--cache-dir <ruta>]
+      [--allow-network] [--max-wait <segundos>]
   brix tool score evaluate --input <archivo>   Evidencia → score, borrador pending
       --dry-run               Muestra el reporte sin escribir nada
       --offline                Nunca toca la red: reutiliza el snapshot de comunidad vigente

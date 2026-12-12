@@ -16,7 +16,7 @@ export const imageIntakeDriver = {
   async extract() {
     calls += 1;
     return new Promise((resolve) => {
-      setTimeout(() => resolve({ late: true }), 350);
+      setTimeout(() => resolve({ late: true }), 1_000).unref();
     });
   },
 };
