@@ -9,6 +9,7 @@ import {
   validateDriverModule,
   validateExtraction,
 } from './contract.mjs';
+import { readCachedResult, writeCachedResult } from './cache.mjs';
 import { ImageIntakeError } from './errors.mjs';
 import { buildOperationId, sha256Hex, stableJson } from './identity.mjs';
 import { MAX_INPUT_BYTES, detectImageMime } from './mime.mjs';
@@ -190,11 +191,13 @@ async function executeIntake(options, deps, signal) {
     contextStage = 'unknown',
     allowNetwork = false,
     maxWaitMs,
+    cacheDir = null,
   } = options;
   const cwd = deps.cwd ?? process.cwd();
 
   requirePath(inputPath, 'inputPath');
   requirePath(driverPath, 'driverPath');
+  if (cacheDir !== null) requirePath(cacheDir, 'cacheDir');
   requirePlainObject(driverConfig, 'driverConfig');
   validateSecretBindings(secrets, secretBindingNames);
   if (typeof allowNetwork !== 'boolean') {
@@ -216,6 +219,7 @@ async function executeIntake(options, deps, signal) {
 
   const resolvedInputPath = path.resolve(cwd, inputPath);
   const resolvedDriverPath = path.resolve(cwd, driverPath);
+  const resolvedCacheDir = cacheDir === null ? null : path.resolve(cwd, cacheDir);
   const bytes = await readInput(resolvedInputPath);
   if (signal.aborted) {
     throw new ImageIntakeError('driver_timeout', 'Image intake exceeded its time limit');
@@ -250,6 +254,15 @@ async function executeIntake(options, deps, signal) {
     driverConfig,
     secretBindingNames,
   });
+
+  const cached = await readCachedResult(resolvedCacheDir, operationId);
+  if (cached.hit) {
+    return {
+      result: cached.result,
+      cacheHit: true,
+      cacheDiagnostic: null,
+    };
+  }
 
   let rawExtraction;
   try {
@@ -292,8 +305,7 @@ async function executeIntake(options, deps, signal) {
     );
   }
 
-  return {
-    result: {
+  const result = {
       schemaVersion: IMAGE_INTAKE_SCHEMA_VERSION,
       operationId,
       status: deriveStatus(extraction, request.fields),
@@ -322,8 +334,20 @@ async function executeIntake(options, deps, signal) {
       warnings: extraction.warnings,
       coverage: extraction.coverage,
       metrics: extraction.metrics,
-    },
+  };
+
+  if (
+    resolvedCacheDir !== null &&
+    cached.diagnostic === null &&
+    result.status === 'complete'
+  ) {
+    await writeCachedResult(resolvedCacheDir, result);
+  }
+
+  return {
+    result,
     cacheHit: false,
+    cacheDiagnostic: cached.diagnostic,
   };
 }
 
