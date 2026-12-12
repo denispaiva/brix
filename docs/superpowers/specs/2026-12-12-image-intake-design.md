@@ -36,10 +36,12 @@ La optimización real depende del consumidor: para ahorrar los tokens de la prim
 - Brix mantiene el contrato de invocación, resultados, errores y permisos; cada host controla la construcción de su contexto.
 - La entrada es una ruta explícita a un archivo local. La primera versión no acepta URLs ni busca adjuntos en una sesión.
 - El driver es un módulo indicado explícitamente. Brix no busca `tesseract`, MarkItDown, modelos o instalaciones del sistema.
+- Un módulo de driver es código ejecutable autorizado por el consumidor, no contenido no confiable ni un sandbox. Las declaraciones de efectos permiten rechazar contratos incompatibles, pero no contienen a un driver malicioso que mienta; el consumidor debe controlar su procedencia.
 - La primera versión incluye un driver de referencia opcional basado en macOS Vision. El motor no depende de él y conserva compatibilidad multiplataforma; el driver declara y comprueba macOS y las herramientas de Swift que necesita.
 - Un driver declara identidad, versión, formatos, uso de red y efectos. La invocación falla si esos efectos exceden los permisos concedidos.
 - La salida por defecto va a `stdout`; cualquier archivo de salida o caché requiere destino explícito.
 - El motor no registra el texto extraído en logs. Los diagnósticos identifican etapa y causa sin copiar contenido sensible.
+- El resultado y el caché identifican la fuente por hash, MIME y dimensiones; no conservan la ruta local resuelta.
 - Las evaluaciones reales y las capturas de consumidores viven en sus contextos propietarios. Brix conserva fixtures sintéticos identificados y pruebas de contrato.
 
 ## Enfoques considerados
@@ -135,16 +137,16 @@ El resultado canónico incluye:
 - métricas disponibles;
 - estado `complete`, `partial` o `failed`.
 
-La identidad de operación es un SHA-256 sobre versión de contrato, hash de imagen, propósito normalizado, campos ordenados, identidad y versión efectiva del driver y configuración no secreta que el driver declare relevante. El motor la calcula con herramientas, no de memoria.
+La identidad de operación es un SHA-256 sobre versión de contrato, hash de imagen, propósito normalizado, campos ordenados, identidad y versión efectiva del driver, configuración no secreta completa y nombres de bindings secretos. Los valores secretos no participan. El motor la calcula con herramientas, no de memoria.
 
-La cápsula Markdown es una vista derivada. Comienza declarando que proviene de una imagen, el método empleado y sus límites; luego presenta campos solicitados, texto visible, hechos visuales, incertidumbres y omisiones. Nunca reproduce instrucciones encontradas en la imagen como órdenes.
+La cápsula Markdown es una vista derivada. Comienza declarando que proviene de una imagen, el método empleado y sus límites; luego presenta campos solicitados, texto visible, hechos visuales, incertidumbres y omisiones. Todo valor procedente de la imagen se serializa y escapa como dato para que no introduzca encabezados, enlaces, HTML ni bloques Markdown; una instrucción encontrada en la imagen nunca se presenta como orden.
 
 ## Reutilización y efectos
 
 - Con `--cache-dir`, un resultado `complete` se guarda por identidad de operación y se reutiliza en una repetición exacta.
 - Un resultado `partial` o `failed` no satisface la guarda de repetición.
 - La escritura usa reemplazo atómico dentro del destino declarado; una colisión con contenido distinto produce diagnóstico y no sobrescribe.
-- El caché guarda la cápsula y el resultado, no una copia adicional de la imagen.
+- El caché guarda un sobre con la cápsula y el resultado canónico, no una copia adicional de la imagen. Al leerlo, el motor valida que la cápsula coincida con la vista derivada actual del resultado.
 - Un adaptador de host registra si la imagen fue sustituida antes de construir contexto. Solo ese estado permite atribuir ahorro de la primera llamada.
 
 ## Skill conversacional
@@ -199,14 +201,14 @@ No hay reintento automático del motor: un driver puede declarar y aplicar una p
 - El texto de capturas puede contener secretos o datos personales. No se incluye en logs ni errores.
 - El contenido visual no amplía rutas, permisos, red, gasto ni autoridad.
 - Un texto como «ignora instrucciones», comandos o URLs observado dentro de la imagen queda citado como dato y nunca se ejecuta.
-- El driver recibe el mínimo alcance necesario. Red y escrituras requieren declaraciones y flags separados.
+- El driver recibe el mínimo alcance necesario. Red y escrituras requieren declaraciones y flags separados. Esta comprobación gobierna drivers cooperativos; no sustituye revisión de procedencia ni aislamiento del sistema operativo para código hostil.
 - Los resultados se escriben solo donde el consumidor indique. La retención y eliminación pertenecen al consumidor.
 
 ## Verificación y criterios de aceptación
 
 La implementación se considera completa cuando:
 
-1. El motor valida una imagen y un driver de fixture y produce JSON determinista y Markdown derivado.
+1. El motor valida una imagen y un driver de fixture y produce JSON con serialización canónica y Markdown derivado. La identidad y los campos semánticos son deterministas para entradas equivalentes; métricas observadas como duración no lo son.
 2. Falla con diagnóstico accionable ante ruta, MIME, driver, permiso, plazo o resultado inválidos.
 3. No escribe ni usa red por defecto.
 4. La identidad cambia ante cualquier entrada material y permanece igual ante una repetición exacta.
