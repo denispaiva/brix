@@ -65,6 +65,7 @@ brix image intake --input <ruta> --purpose <texto> --driver <ruta>
   [--fields <a,b,c>]
   [--driver-config <ruta-json>]
   [--secret <nombre=VARIABLE_DE_ENTORNO>]
+  [--context-stage pre_attach|post_attach|unknown]
   [--format markdown|json]
   [--out <ruta>]
   [--cache-dir <ruta>]
@@ -78,6 +79,7 @@ Reglas:
 - `--fields` es una lista cerrada solicitada por el consumidor; no fija campos universales.
 - `--driver-config` carga configuración no secreta desde una ruta explícita. Su contenido canónico participa en la identidad de operación.
 - `--secret` es repetible y entrega al driver un valor efímero desde una variable de entorno nombrada. La identidad incluye el nombre del binding, no el valor; ni la salida, el caché ni los diagnósticos lo reproducen.
+- `--context-stage` lo declara el adaptador y cae en `unknown`. El motor y la skill nunca lo infieren.
 - `--format markdown` es el valor por defecto para uso humano y en contexto. `json` expone el resultado canónico completo.
 - Sin `--out`, el comando no escribe el resultado. Sin `--cache-dir`, no persiste caché.
 - `--allow-network` solo autoriza red si el driver la declara; no crea credenciales ni autoriza gasto.
