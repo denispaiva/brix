@@ -15,15 +15,15 @@
 - Fijar el SHA de Brix evaluado. La línea base observada al preparar este plan fue `1eedd1c7a033accb462bd3341441ea99ac29e3f9`; `origin/main` estaba en `591c25f4aed01f0f68f25f1f7a59c9b21959bd66` y no contiene todavía todo `image-intake`.
 - Mantener evaluaciones reales, evidencia de consumidores y decisiones de adopción en VCX o en el proyecto propietario; no agregarlas al producto Brix.
 - No inferir rutas, portfolios, drivers, instalaciones ni consumidores. Cada piloto recibe repositorio, revisión, configuración, permisos y autoridad explícitos.
-- Separar `implemented`, `candidate`, `documented_target` y `historical`; documentación o tests verdes no demuestran utilidad ni adopción.
+- Separar estado de implementación (`implemented`, `documented_target`, `historical`), ciclo de vida (`active`, `candidate`, `deprecated`) y estado de evaluación/adopción. Documentación o tests verdes no demuestran utilidad ni adopción.
 - Evaluar cada capacidad por resultados observables y contraejemplos. Un score agregado es secundario y nunca compensa un bloqueo de seguridad, autoridad, fidelidad o recuperación.
 - Brix conserva contratos y lógica reusable. Blends conserva método y coordinación; Cellar conserva y conduce el estado; cada proyecto conserva sus adaptadores y evidencia particular.
 - Toda alternativa externa se evalúa con revisión/versionado fijados, licencia, mantenimiento, privacidad, costo total y salida. No agregar dependencias para completar una tabla.
 - La decisión humana identifica capacidad, revisión, consumidor, alcance y estado (`adopt`, `pilot`, `improve`, `defer`, `replace` o `retire`).
-- Reutilizar la evaluación de `brix-image-intake` del 2026-12-13 mientras su revisión y condiciones sigan siendo aplicables; no repetirla para obtener un resultado más favorable.
+- Referenciar evaluaciones previas solo cuando exista un artefacto durable en el contexto propietario, con ruta y revisión verificables. Una conversación o artefacto temporal no se convierte en segunda fuente en Brix.
 - El piloto selecciona capacidades por evidencia de uso existente, no por variedad teórica. Código, documentación, tests y fixtures demuestran implementación o controles, pero no cuentan por sí solos como uso.
 - Evidencia de uso admisible: salidas consumidas, commits o PR vinculados, decisiones posteriores, reportes de sesión, manifiestos, incidentes, reintentos, abandono, repetición, atención o costo observado. Toda lectura respeta el ámbito y la privacidad del contexto propietario.
-- Reproducir la nota actual con la misma rúbrica antes de proponer mejoras. Una nota proyectada se etiqueta como proyección; solo evidencia posterior a un cambio puede elevar la nota observada.
+- Si existe una nota previa, reproducirla únicamente con su misma escala, agregación y evidencia. Si no existe, registrar gates y dimensiones sin fabricar una nota. Una proyección se etiqueta como tal; solo evidencia posterior a un cambio puede elevar una nota observada.
 - No modificar Salmanazar ni Teyst como parte de la evaluación general. Cualquier piloto en esos productos requiere alcance y autorización separados.
 
 ## Review Focus
@@ -42,7 +42,7 @@ Este listado es una hipótesis de alcance obtenida del árbol actual; Task 1 pro
 
 | Grupo | Capacidad | Estado inicial observado |
 |---|---|---|
-| CLI | `image intake` | implementada en el `HEAD` actual; evaluación previa recomienda diferir su adopción general |
+| CLI | `image intake` | implementada en el `HEAD` actual |
 | CLI | `tool score evaluate/decide` | implementada |
 | CLI | `idea` como generador de `SPEC.md` | implementada; el nombre colisiona con la interfaz objetivo de ingreso de ideas |
 | CLI | `graduate` | implementada |
@@ -50,15 +50,15 @@ Este listado es una hipótesis de alcance obtenida del árbol actual; Task 1 pro
 | CLI | `finops validate` | implementada |
 | CLI | `seed run/validate/clean/list` | implementada mediante drivers explícitos |
 | Skill | `brix-image-intake` | implementada en el `HEAD` actual; ligada al contrato CLI |
-| Skill | `brix-killer-questions` | candidata, sin admisión general demostrada |
-| Skill | `brix-llm-council` | disponible como procedimiento; no equivale a un comando público implementado |
+| Skill | `brix-killer-questions` | procedimiento implementado; ciclo de vida candidato |
+| Skill | `brix-llm-council` | procedimiento implementado; no equivale a un comando público implementado |
 | Objetivo | preparación de propuestas `brix idea` / `/idea` | documentada, no implementada con esa semántica |
 | Objetivo | `brix council` / `/council` por archivo | documentada, no implementada como CLI pública |
 | Objetivo | arquitectura de referencia y base de costos | documentada, interfaz ejecutable no demostrada |
 
-## Resultado de cada capacidad
+## Resultado por capacidad y consumidor
 
-Cada ficha debe terminar con exactamente una recomendación primaria y, si corresponde, una alternativa:
+Cada ficha debe terminar con una recomendación primaria por par capacidad/consumidor pertinente y, si corresponde, una alternativa. Una síntesis de producto puede resumirlas, pero no reemplazarlas ni forzar una recomendación única cuando el encaje difiere:
 
 - `keep`: mantener sin cambio material.
 - `improve_brix`: corregir o ampliar el contrato reusable en Brix.
@@ -82,15 +82,23 @@ Una capacidad es elegible cuando tiene, como mínimo:
 
 Para cada capacidad elegida, el piloto produce:
 
-- nota actual reproducida y sus descuentos concretos;
+- nota actual reproducida y sus descuentos concretos solo cuando exista una rúbrica previa reproducible; en otro caso, baseline por gates y dimensiones;
 - secuencia `entrada → ejecución → salida → consumo → resultado`;
 - fricciones y contraejemplos observados, no solo imaginados;
 - una alternativa simple, una mejora interna y, si existe, una alternativa externa real;
-- mapa `defecto → cambio propuesto → evidencia necesaria → mejora máxima justificable de nota`;
+- mapa `defecto → cambio propuesto → evidencia necesaria → mejora máxima justificable`, expresada en la escala previa cuando exista;
 - recomendación de mejora y un experimento mínimo para demostrarla;
 - nota posterior únicamente si el experimento se ejecuta con evidencia comparable.
 
-`brix-image-intake` sirve para calibrar la plantilla con su evaluación existente, pero esa evaluación no se presenta como evidencia de uso en sesiones reales. `brix-killer-questions` tampoco entra al piloto por su único caso ficticio salvo que Task 1 encuentre usos posteriores. Los fixtures quedan reservados para reproducir un defecto observado o verificar una corrección.
+`brix-image-intake` no calibra la plantilla hasta que su evaluación de sesión sea materializada en una ruta propietaria durable y revisable. `brix-killer-questions` tampoco entra al piloto por casos ficticios salvo que Task 1 encuentre usos reales posteriores. Los fixtures quedan reservados para reproducir un defecto observado o verificar una corrección.
+
+### Coordenadas explícitas de esta ejecución piloto
+
+- Producto evaluado: `https://github.com/denispaiva/brix`, revisión `1eedd1c7a033accb462bd3341441ea99ac29e3f9`. El workspace fuente observado al iniciar fue `/Users/denis/conductor/workspaces/brix/jakarta`; no se reutiliza como checkout limpio después de que su rama avance.
+- Contexto propietario: `https://github.com/denispaiva/vcx`, base observada al iniciar `c9310cac859e1e42ea3f5fbd1cad458838308155`. El workspace de salida fue `/Users/denis/conductor/workspaces/vcx/islamabad`; que su `HEAD` avance al versionar resultados es esperado y no redefine la base capturada.
+- `BRIX_ROOT` apunta a un worktree detached, limpio y descartable creado explícitamente en `.context/tmp` desde la revisión fijada; nunca al workspace mutable anterior. `VCX_ROOT` apunta al workspace de salida y registra su base antes de escribir.
+- Los comandos usan `git -C "$BRIX_ROOT"` o `git -C "$VCX_ROOT"`; ambas rutas se proporcionan de forma explícita y se validan contra URL y revisión/base. Ningún paso busca repositorios hermanos. Una repetición crea un `BRIX_ROOT` nuevo y una rama de salida nueva o aborta; no mezcla artefactos del ciclo anterior.
+- La captura de `image-intake` disponible al inicio era una referencia de sesión, no un reporte durable en VCX. Por eso este piloto solo la registra como gap; no importa su conclusión ni sus disparadores al producto.
 
 ### Task 1: Congelar revisión y construir el inventario observado
 
@@ -101,11 +109,11 @@ Para cada capacidad elegida, el piloto produce:
 
 **Interfaces:**
 - Consumes: un clon limpio de Brix y los SHAs explícitos de `HEAD` y `origin/main`.
-- Produces: `CatalogEntry[]`, donde cada entrada declara `id`, `kind`, `status`, `sourcePaths`, `publicEntryPoints`, `owner`, `revision`, `evidenceRefs`, `usageEvidenceRefs` y `usageEvidenceStrength`.
+- Produces: `CatalogEntry[]`, donde cada entrada declara `id`, `kind`, `implementationStatus`, `lifecycleStatus`, `evaluationStatus`, `adoptionStatus`, `sourcePaths`, `publicEntryPoints`, `owner`, `revision`, `evidenceRefs`, `usageEvidenceRefs` y `usageEvidenceStrength`.
 
 - [ ] **Step 1: Registrar precondiciones**
 
-  Ejecutar `git status --short`, `git rev-parse HEAD origin/main` y `node --version`. Abortará la captura si el árbol de Brix tiene cambios no atribuibles a la revisión evaluada.
+  Crear `BRIX_ROOT` como worktree detached limpio en la revisión fijada. Ejecutar los comandos con `git -C "$BRIX_ROOT"` y registrar también `git -C "$VCX_ROOT" rev-parse HEAD`, URL remota y ruta de ambos checkouts. Abortará antes de escribir si Brix no está exactamente en la revisión o no está limpio, si VCX no está en la base declarada al comienzo del ciclo o si su árbol ya contiene cambios. En una auditoría posterior se valida el commit de salida, no se exige que el workspace siga en la base inicial.
 
 - [ ] **Step 2: Enumerar las superficies públicas observables**
 
@@ -113,11 +121,11 @@ Para cada capacidad elegida, el piloto produce:
 
 - [ ] **Step 3: Clasificar estado sin inferencias**
 
-  Asignar `implemented`, `candidate`, `documented_target` o `historical`; registrar por separado contradicciones entre código, paquete y documentación.
+  Asignar por separado implementación, ciclo de vida, evaluación y adopción; registrar contradicciones entre código, paquete y documentación sin colapsarlas en una sola etiqueta.
 
 - [ ] **Step 4: Verificar completitud del inventario**
 
-  Comparar cada ruta CLI y cada skill observada contra `catalog.json`. El chequeo falla ante entradas faltantes, IDs duplicados o archivos fuente inexistentes.
+  Comparar cada ruta CLI, skill, schema, driver y entry point público observado contra `catalog.json`. El chequeo falla ante entradas faltantes, IDs duplicados, superficies públicas omitidas o archivos fuente inexistentes.
 
 - [ ] **Step 5: Relevar evidencia de uso en contextos propietarios**
 
@@ -186,19 +194,23 @@ Para cada capacidad elegida, el piloto produce:
 
 - [ ] **Step 4: Validar la plantilla con evidencia existente**
 
-  Aplicarla a `brix-image-intake` reutilizando el reporte del 2026-12-13. La plantilla debe distinguir evaluación de uso, expresar `defer`, ahorro favorable en un caso y regresión en otros sin ocultarlos tras una media.
+  Aplicarla a una evaluación previa solo si Task 1 localiza un reporte propietario durable y fija su ruta y revisión. Si no existe, validar la estructura con un fixture marcado como sintético sin emitir recomendación de adopción.
 
 - [ ] **Step 5: Commit de la plantilla**
 
   No copiar el contenido completo del reporte previo; referenciarlo por revisión y ruta propietaria.
 
-- [ ] **Step 6: Ejecutar el piloto evidence-first**
+- [ ] **Step 6: Gate de autoridad para cada experimento**
 
-  Para cada capacidad seleccionada en Task 1, reproducir la nota actual, identificar los descuentos respaldados, formular mejoras y ejecutar como máximo un experimento de mayor valor informativo. No modificar la rúbrica ni el producto para obtener una nota favorable.
+  Antes de ejecutar una invocación nueva, exigir una aprobación humana afirmativa y verificable. El registro incluye `approvalRef` a su fuente durable, aprobador competente, fecha, capacidad y revisión exactas, consumidor, alcance, datos, efectos, presupuesto de tiempo/dinero/invocaciones, destino de outputs, expiración o condición de revisión y rollback. Verificar que la fuente diga explícitamente que autoriza esa corrida y que alcance y presupuesto coincidan; nombrar a la autoridad, el silencio o una aprobación de la rúbrica no pasan el gate. Sin esa referencia válida, producir solo el diseño del experimento.
 
-- [ ] **Step 7: Gate de continuación**
+- [ ] **Step 7: Ejecutar el piloto evidence-first**
 
-  Continuar al catálogo completo solo si al menos dos capacidades producen una oportunidad accionable o una conclusión sólida de `keep/no_fit`, con procedencia suficiente para revisión independiente. Si no, corregir el método antes de abrir las olas A–C.
+  Para cada capacidad seleccionada en Task 1, reproducir una nota solo cuando su rúbrica sea verificable, identificar los descuentos respaldados, formular mejoras y ejecutar como máximo un experimento de mayor valor informativo que haya pasado el Step 6. No modificar la rúbrica ni el producto para obtener una nota favorable.
+
+- [ ] **Step 8: Gate de continuación**
+
+  Una capacidad con evidencia suficiente alcanza para validar o refutar el método; no se amplía alcance para fabricar una segunda. Las olas de inventario pueden continuar para documentar gaps, pero una ola de experimentos solo incluye capacidades elegibles y autorizadas. Si ninguna califica, cerrar el piloto con esa conclusión y revisar el método únicamente si el defecto está en la captura, no en la ausencia real de uso.
 
 ### Task 4: Revisar la ola A — núcleo transversal y utilidades acotadas
 
@@ -240,7 +252,7 @@ Para cada capacidad elegida, el piloto produce:
 - Create in VCX: `docs/tooling/brix-catalog/reviews/spec-generator.md`
 
 **Interfaces:**
-- Consumes: Task 3 template, existing image-intake evaluation, and separately authorized project fixtures.
+- Consumes: Task 3 template, any durable proprietary image-intake report found by Task 1, and separately authorized project fixtures.
 - Produces: recommendations that distinguish reusable engine from consumer adapters.
 
 - [ ] **Step 1: Revisar `seed` sin tocar productos reales**
@@ -249,7 +261,7 @@ Para cada capacidad elegida, el piloto produce:
 
 - [ ] **Step 2: Consolidar `image intake`**
 
-  Importar la conclusión `defer` existente, registrar su revisión y disparadores: corregir falsos `complete`, compactar salida, medir `pre_attach` real y resolver aislamiento/retención. Reevaluar solo cuando cambie uno de esos hechos.
+  Si existe un reporte durable, referenciarlo por ruta y revisión y evaluar si sus condiciones siguen vigentes. Si no existe, registrar el gap y no copiar conclusiones, defectos ni disparadores desde conversaciones o desde Brix.
 
 - [ ] **Step 3: Revisar el generador actual `brix idea`**
 
@@ -264,6 +276,7 @@ Para cada capacidad elegida, el piloto produce:
 **Files:**
 - Create in VCX: `docs/tooling/brix-catalog/reviews/killer-questions.md`
 - Create in VCX: `docs/tooling/brix-catalog/reviews/llm-council.md`
+- Create in VCX: `docs/tooling/brix-catalog/reviews/council-by-file-target.md`
 - Create in VCX: `docs/tooling/brix-catalog/reviews/idea-intake-target.md`
 - Create in VCX: `docs/tooling/brix-catalog/reviews/reference-architecture-target.md`
 
@@ -273,21 +286,25 @@ Para cada capacidad elegida, el piloto produce:
 
 - [ ] **Step 1: Evaluar `brix-killer-questions`**
 
-  Usar propuestas ficticias y comparar contra revisión humana simple y contra no usar skill. Medir preguntas que cambian una decisión, falsos bloqueos, repetición y atención humana.
+  Usar propuestas ficticias solo para verificar forma, determinismo y controles técnicos; etiquetar la evidencia como sintética y no inferir valor ni cambio decisional. Medir valor, falsos bloqueos, repetición y atención humana únicamente con una muestra real, baseline, decisor y criterios observables autorizados.
 
 - [ ] **Step 2: Evaluar `brix-llm-council`**
 
-  Fijar presupuesto máximo, diversidad real de modelos, fallos parciales, repetición y utilidad incremental frente a una revisión independiente única. No contar diversidad de persona como diversidad de modelo.
+  Diseñar presupuesto máximo, diversidad real de modelos, fallos parciales, repetición y utilidad incremental frente a una revisión independiente única. No ejecutar el consejo sin el gate de autoridad de Task 3 ni contar diversidad de persona como diversidad de modelo.
 
-- [ ] **Step 3: Revisar el objetivo `/idea`**
+- [ ] **Step 3: Revisar el objetivo `brix council` / `/council` por archivo**
+
+  Revisar por separado el contrato objetivo, compatibilidad con la skill, entradas por archivo, fallos parciales, presupuesto y estado `documented_target`. La evidencia de la skill no demuestra que el comando exista ni que su interfaz sea adecuada.
+
+- [ ] **Step 4: Revisar el objetivo `/idea`**
 
   Separar extracción, plantilla, rondas de preguntas y gate humano. Comparar una capacidad compuesta con adaptadores delgados frente a un comando monolítico; no implementar hasta resolver compatibilidad con `brix spec`.
 
-- [ ] **Step 4: Revisar arquitectura de referencia**
+- [ ] **Step 5: Revisar arquitectura de referencia**
 
   Verificar si existe demanda recurrente y datos de entrada suficientes. Comparar plantilla explícita, skill guiada y motor estructurado; preferir plantilla hasta que dos consumidores demuestren lógica común estable.
 
-- [ ] **Step 5: Gate de ola C**
+- [ ] **Step 6: Gate de ola C**
 
   Ninguna capacidad objetivo recibe nota de implementación. Una propuesta convincente sigue siendo `documented_target` hasta que existan contrato ejecutable y evidencia.
 
@@ -361,7 +378,7 @@ Para cada capacidad elegida, el piloto produce:
 
 - [ ] **Step 1: Escribir pruebas de deriva**
 
-  Casos: nuevo comando, skill retirada, fuente inexistente, ID duplicado y revisión Brix distinta. Cada caso debe fallar con una acción concreta.
+  Casos: nuevo comando, skill retirada, schema o driver público agregado/retirado, entry point cambiado, fuente inexistente, ID duplicado y revisión Brix distinta. Cada caso debe fallar con una acción concreta.
 
 - [ ] **Step 2: Verificar que fallen**
 
