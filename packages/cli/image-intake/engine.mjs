@@ -1,4 +1,4 @@
-import { readFile, stat } from 'node:fs/promises';
+import { open } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -10,13 +10,33 @@ import {
   validateExtraction,
 } from './contract.mjs';
 import { readCachedResult, writeCachedResult } from './cache.mjs';
-import { ImageIntakeError } from './errors.mjs';
+import { ImageIntakeDriverError, ImageIntakeError } from './errors.mjs';
 import { buildOperationId, sha256Hex, stableJson } from './identity.mjs';
 import { MAX_INPUT_BYTES, detectImageMime } from './mime.mjs';
 
-function publicError(error, fallbackCode, fallbackMessage) {
+function publicError(error, fallbackCode, fallbackMessage, options) {
   if (error instanceof ImageIntakeError) return error;
-  return new ImageIntakeError(fallbackCode, fallbackMessage);
+  return new ImageIntakeError(fallbackCode, fallbackMessage, options);
+}
+
+const SAFE_DRIVER_ERRORS = new Map([
+  ['macos_vision_unavailable', 'macOS Vision is unavailable on this platform'],
+  ['macos_vision_xcrun_unavailable', 'macOS developer tools are unavailable'],
+  ['macos_vision_invalid_config', 'macOS Vision driver configuration is invalid'],
+  ['macos_vision_invalid_output', 'macOS Vision returned invalid output'],
+  ['macos_vision_image_too_large', 'Image dimensions exceed the macOS Vision pixel limit'],
+  ['macos_vision_unsupported_image', 'macOS Vision cannot decode this image'],
+  ['macos_vision_input_unreadable', 'macOS Vision could not read the supplied image bytes'],
+  ['macos_vision_failed', 'macOS Vision extraction failed'],
+]);
+
+function throwIfAborted(signal) {
+  if (signal.aborted) {
+    throw new ImageIntakeError(
+      'driver_timeout',
+      'Image intake exceeded its time limit',
+    );
+  }
 }
 
 function requirePath(value, name) {
@@ -101,21 +121,29 @@ function sanitizeSecrets(value, secrets, seen = new Set()) {
     if (Array.isArray(value)) {
       return value.map((item) => sanitizeSecrets(item, secrets, seen));
     }
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [
-        key,
-        sanitizeSecrets(item, secrets, seen),
-      ]),
-    );
+    const entries = [];
+    const sanitizedKeys = new Set();
+    for (const [key, item] of Object.entries(value)) {
+      const sanitizedKey = sanitizeSecrets(key, secrets, seen);
+      if (sanitizedKeys.has(sanitizedKey)) {
+        throw new ImageIntakeError(
+          'driver_output_invalid',
+          'Image driver returned colliding keys after secret redaction',
+        );
+      }
+      sanitizedKeys.add(sanitizedKey);
+      entries.push([sanitizedKey, sanitizeSecrets(item, secrets, seen)]);
+    }
+    return Object.fromEntries(entries);
   } finally {
     seen.delete(value);
   }
 }
 
-async function readInput(inputPath) {
-  let details;
+async function readInput(inputPath, openImpl = open) {
+  let handle;
   try {
-    details = await stat(inputPath);
+    handle = await openImpl(inputPath, 'r');
   } catch (cause) {
     throw new ImageIntakeError(
       'input_unreadable',
@@ -123,27 +151,53 @@ async function readInput(inputPath) {
       { cause },
     );
   }
-  if (!details.isFile()) {
-    throw new ImageIntakeError(
-      'input_unreadable',
-      `Image input is not a file: ${inputPath}`,
-    );
-  }
-  if (details.size > MAX_INPUT_BYTES) {
-    throw new ImageIntakeError(
-      'input_too_large',
-      `Image input exceeds the ${MAX_INPUT_BYTES}-byte limit: ${inputPath}`,
-    );
-  }
+  try {
+    const details = await handle.stat();
+    if (!details.isFile()) {
+      throw new ImageIntakeError(
+        'input_unreadable',
+        `Image input is not a file: ${inputPath}`,
+      );
+    }
+    if (details.size > MAX_INPUT_BYTES) {
+      throw new ImageIntakeError(
+        'input_too_large',
+        `Image input exceeds the ${MAX_INPUT_BYTES}-byte limit: ${inputPath}`,
+      );
+    }
 
-  try {
-    return await readFile(inputPath);
+    const chunks = [];
+    let total = 0;
+    while (total <= MAX_INPUT_BYTES) {
+      const buffer = Buffer.allocUnsafe(
+        Math.min(64 * 1024, MAX_INPUT_BYTES + 1 - total),
+      );
+      const { bytesRead } = await handle.read(
+        buffer,
+        0,
+        buffer.length,
+        null,
+      );
+      if (bytesRead === 0) break;
+      chunks.push(buffer.subarray(0, bytesRead));
+      total += bytesRead;
+    }
+    if (total > MAX_INPUT_BYTES) {
+      throw new ImageIntakeError(
+        'input_too_large',
+        `Image input exceeds the ${MAX_INPUT_BYTES}-byte limit: ${inputPath}`,
+      );
+    }
+    return Buffer.concat(chunks, total);
   } catch (cause) {
+    if (cause instanceof ImageIntakeError) throw cause;
     throw new ImageIntakeError(
       'input_unreadable',
       `Cannot read image input: ${inputPath}`,
       { cause },
     );
+  } finally {
+    await handle.close().catch(() => {});
   }
 }
 
@@ -214,16 +268,19 @@ async function executeIntake(options, deps, signal) {
     stableJson(driverConfig);
     stableJson(secretBindingNames);
   } catch (error) {
-    throw publicError(error, 'invalid_request', 'Image intake request is invalid');
+    throw publicError(
+      error,
+      'invalid_request',
+      'Image intake request is invalid',
+      { exitCode: 2 },
+    );
   }
 
   const resolvedInputPath = path.resolve(cwd, inputPath);
   const resolvedDriverPath = path.resolve(cwd, driverPath);
   const resolvedCacheDir = cacheDir === null ? null : path.resolve(cwd, cacheDir);
-  const bytes = await readInput(resolvedInputPath);
-  if (signal.aborted) {
-    throw new ImageIntakeError('driver_timeout', 'Image intake exceeded its time limit');
-  }
+  const bytes = await readInput(resolvedInputPath, deps.openInput ?? open);
+  throwIfAborted(signal);
   const mime = detectImageMime(bytes);
   if (mime === null) {
     throw new ImageIntakeError(
@@ -233,9 +290,7 @@ async function executeIntake(options, deps, signal) {
   }
 
   const driver = await loadDriver(resolvedDriverPath);
-  if (signal.aborted) {
-    throw new ImageIntakeError('driver_timeout', 'Image intake exceeded its time limit');
-  }
+  throwIfAborted(signal);
   if (!driver.formats.includes(mime)) {
     throw new ImageIntakeError(
       'unsupported_driver_format',
@@ -255,10 +310,20 @@ async function executeIntake(options, deps, signal) {
     secretBindingNames,
   });
 
-  const cached = await readCachedResult(resolvedCacheDir, operationId);
+  const readCache = deps.readCachedResult ?? readCachedResult;
+  const writeCache = deps.writeCachedResult ?? writeCachedResult;
+  const cached = await readCache(resolvedCacheDir, operationId);
+  throwIfAborted(signal);
   if (cached.hit) {
+    const result = {
+      ...cached.result,
+      request: {
+        ...cached.result.request,
+        contextStage: request.contextStage,
+      },
+    };
     return {
-      result: cached.result,
+      result,
       cacheHit: true,
       cacheDiagnostic: null,
     };
@@ -286,16 +351,25 @@ async function executeIntake(options, deps, signal) {
         secrets: { ...secrets },
       },
     );
-  } catch {
-    if (signal.aborted) {
-      throw new ImageIntakeError('driver_timeout', 'Image intake exceeded its time limit');
+  } catch (error) {
+    throwIfAborted(signal);
+    if (
+      error instanceof ImageIntakeDriverError &&
+      SAFE_DRIVER_ERRORS.has(error.code)
+    ) {
+      throw new ImageIntakeError(
+        error.code,
+        SAFE_DRIVER_ERRORS.get(error.code),
+      );
     }
     throw new ImageIntakeError('driver_failed', `Image driver ${driver.id} failed`);
   }
+  throwIfAborted(signal);
 
   let extraction;
   try {
     extraction = sanitizeSecrets(rawExtraction, secrets);
+    stableJson(extraction);
     validateExtraction(extraction, request.fields);
   } catch (error) {
     throw publicError(
@@ -341,7 +415,9 @@ async function executeIntake(options, deps, signal) {
     cached.diagnostic === null &&
     result.status === 'complete'
   ) {
-    await writeCachedResult(resolvedCacheDir, result);
+    throwIfAborted(signal);
+    await writeCache(resolvedCacheDir, result, { signal });
+    throwIfAborted(signal);
   }
 
   return {

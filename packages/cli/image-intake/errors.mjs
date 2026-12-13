@@ -6,3 +6,11 @@ export class ImageIntakeError extends Error {
     this.exitCode = exitCode;
   }
 }
+
+export class ImageIntakeDriverError extends Error {
+  constructor(code, cause) {
+    super(code, cause === undefined ? undefined : { cause });
+    this.name = 'ImageIntakeDriverError';
+    this.code = code;
+  }
+}

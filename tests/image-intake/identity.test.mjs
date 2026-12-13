@@ -32,6 +32,16 @@ test('stableJson rejects values JSON cannot represent canonically', () => {
   assert.throws(() => stableJson({ value: Number.NaN }), /finite/);
 });
 
+test('stableJson preserves special own keys instead of mutating prototypes', () => {
+  const special = JSON.parse('{"__proto__":42,"constructor":"value"}');
+
+  assert.equal(
+    stableJson(special),
+    '{"__proto__":42,"constructor":"value"}',
+  );
+  assert.notEqual(stableJson(special), stableJson({ constructor: 'value' }));
+});
+
 test('sha256Hex hashes UTF-8 bytes', () => {
   assert.equal(
     sha256Hex('brix'),

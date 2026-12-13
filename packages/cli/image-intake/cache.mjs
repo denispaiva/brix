@@ -217,7 +217,17 @@ export async function readCachedResult(cacheDir, operationId) {
   return { hit: true, result, capsule, diagnostic: null };
 }
 
-export async function writeCachedResult(cacheDir, result) {
+function throwIfAborted(signal) {
+  if (signal?.aborted) {
+    throw new ImageIntakeError(
+      'driver_timeout',
+      'Image intake exceeded its time limit',
+    );
+  }
+}
+
+export async function writeCachedResult(cacheDir, result, { signal } = {}) {
+  throwIfAborted(signal);
   if (result?.status !== 'complete') {
     throw new ImageIntakeError(
       'cache_not_reusable',
@@ -243,7 +253,6 @@ export async function writeCachedResult(cacheDir, result) {
   const destination = cacheFile(cacheDir, result.operationId);
   const capsule = renderImageIntakeMarkdown(result);
   const serialized = stableJson({ result, capsule });
-  await mkdir(cacheDir, { recursive: true, mode: 0o700 });
   const temporary = path.join(
     cacheDir,
     `.${result.operationId}.${randomUUID()}.tmp`,
@@ -251,13 +260,19 @@ export async function writeCachedResult(cacheDir, result) {
   let handle;
 
   try {
+    await mkdir(cacheDir, { recursive: true, mode: 0o700 });
+    throwIfAborted(signal);
     handle = await open(temporary, 'wx', 0o600);
+    throwIfAborted(signal);
     await handle.writeFile(serialized, 'utf8');
+    throwIfAborted(signal);
     await handle.sync();
+    throwIfAborted(signal);
     await handle.close();
     handle = null;
 
     try {
+      throwIfAborted(signal);
       await link(temporary, destination);
       return { written: true, capsule };
     } catch (error) {

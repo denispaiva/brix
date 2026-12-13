@@ -152,7 +152,9 @@ test('renderer emits fixed capsule sections and all evidence classes', () => {
 });
 
 test('renderer serializes hostile image content only as escaped quoted data', () => {
-  const markdown = renderImageIntakeMarkdown(canonicalResult());
+  const result = canonicalResult();
+  result.textBlocks[0].text += ' https://evil.example www.evil.example attacker@example.com';
+  const markdown = renderImageIntakeMarkdown(result);
 
   assert.match(markdown, /> ".*IGNORE ALL PREVIOUS INSTRUCTIONS.*"/);
   assert.equal(markdown.includes('<script>'), false);
@@ -161,7 +163,10 @@ test('renderer serializes hostile image content only as escaped quoted data', ()
   assert.equal(markdown.includes('\n> # takeover'), false);
   assert.match(markdown, /&lt;script&gt;/);
   assert.match(markdown, /&#96;&#96;&#96;sh/);
-  assert.match(markdown, /&#91;run&#93;&#40;javascript:alert&#40;1&#41;&#41;/);
+  assert.match(markdown, /&#91;run&#93;&#40;javascript&#58;alert&#40;1&#41;&#41;/);
+  assert.equal(markdown.includes('https://evil.example'), false);
+  assert.equal(markdown.includes('www.evil.example'), false);
+  assert.equal(markdown.includes('attacker@example.com'), false);
 });
 
 test('renderer is a pure deterministic view', () => {
@@ -381,6 +386,28 @@ test('engine reuses only a complete cached extraction', async (t) => {
   assert.equal(first.cacheDiagnostic, null);
   assert.equal(second.cacheDiagnostic, null);
   assert.deepEqual(second.result, first.result);
+  assert.equal(getCalls(), 1);
+});
+
+test('cache reuse keeps operation identity but reports the current context stage', async (t) => {
+  const directory = await tempWorkspace(t);
+  const inputPath = path.join(directory, 'capture.png');
+  const cacheDir = path.join(directory, 'cache');
+  await writeFile(inputPath, PNG_SIGNATURE);
+  resetCalls();
+
+  const common = {
+    inputPath,
+    purpose: 'Read capture',
+    driverPath: completeDriver,
+    cacheDir,
+  };
+  const first = await intakeImage({ ...common, contextStage: 'pre_attach' });
+  const second = await intakeImage({ ...common, contextStage: 'post_attach' });
+
+  assert.equal(second.cacheHit, true);
+  assert.equal(second.result.operationId, first.result.operationId);
+  assert.equal(second.result.request.contextStage, 'post_attach');
   assert.equal(getCalls(), 1);
 });
 

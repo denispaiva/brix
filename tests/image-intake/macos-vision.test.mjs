@@ -79,10 +79,20 @@ function request(overrides = {}) {
   };
 }
 
-function fakeChild({ stdout = '', stderr = '', code = 0, error = null, wait = false } = {}) {
+function fakeChild({
+  stdout = '',
+  stdoutChunks = null,
+  stderr = '',
+  code = 0,
+  error = null,
+  wait = false,
+} = {}) {
   const child = new EventEmitter();
+  child.stdin = new PassThrough();
   child.stdout = new PassThrough();
   child.stderr = new PassThrough();
+  child.input = [];
+  child.stdin.on('data', (chunk) => child.input.push(Buffer.from(chunk)));
   child.killedByTest = false;
   child.kill = () => {
     child.killedByTest = true;
@@ -95,7 +105,11 @@ function fakeChild({ stdout = '', stderr = '', code = 0, error = null, wait = fa
         child.emit('error', error);
         return;
       }
-      child.stdout.end(stdout);
+      if (stdoutChunks === null) child.stdout.end(stdout);
+      else {
+        for (const chunk of stdoutChunks) child.stdout.write(chunk);
+        child.stdout.end();
+      }
       child.stderr.end(stderr);
       child.emit('close', code, null);
     });
@@ -152,8 +166,8 @@ test('adapter invokes xcrun without shell and converts Swift observations', asyn
   assert.deepEqual(process.calls[0].args.slice(0, 4), [
     'swift',
     process.calls[0].args[1],
-    '--input',
-    '/tmp/session-capture.png',
+    '--stdin-mime',
+    'image/png',
   ]);
   assert.deepEqual(process.calls[0].args.slice(4), [
     '--language',
@@ -162,7 +176,9 @@ test('adapter invokes xcrun without shell and converts Swift observations', asyn
     'en-US',
   ]);
   assert.equal(process.calls[0].options.shell, false);
-  assert.deepEqual(process.calls[0].options.stdio, ['ignore', 'pipe', 'pipe']);
+  assert.deepEqual(process.calls[0].options.stdio, ['pipe', 'pipe', 'pipe']);
+  assert.deepEqual(Buffer.concat(process.child().input), request().bytes);
+  assert.equal(JSON.stringify(process.calls).includes('/tmp/session-capture.png'), false);
   assert.equal(JSON.stringify(process.calls).includes('must-not-reach-process'), false);
   assert.deepEqual(extraction.textBlocks, [
     {
@@ -243,6 +259,19 @@ test('adapter hides Swift stdout and stderr on process failure', async () => {
   );
 });
 
+test('adapter maps only recognized Swift failure codes to actionable diagnostics', async () => {
+  const process = spawnFixture({ stderr: 'image_too_large\n', code: 1 });
+  const driver = createMacOSVisionDriver({
+    platform: 'darwin',
+    spawnImpl: process.spawnImpl,
+  });
+
+  await assert.rejects(
+    driver.extract(request(), { signal: new AbortController().signal }),
+    (error) => error.code === 'macos_vision_image_too_large',
+  );
+});
+
 test('adapter rejects invalid Swift JSON without reflecting it', async () => {
   const process = spawnFixture({ stdout: '{invalid secret json' });
   const driver = createMacOSVisionDriver({
@@ -256,6 +285,33 @@ test('adapter rejects invalid Swift JSON without reflecting it', async () => {
       error.message === 'macos_vision_invalid_output' &&
       !error.message.includes('secret'),
   );
+});
+
+test('adapter decodes UTF-8 correctly when a character spans stdout chunks', async () => {
+  const serialized = Buffer.from(JSON.stringify({
+    width: 10,
+    height: 10,
+    durationMs: 1,
+    blocks: [{
+      text: 'café',
+      confidence: 0.9,
+      region: { x: 0, y: 0, w: 1, h: 1 },
+    }],
+  }));
+  const splitAt = serialized.indexOf(Buffer.from('é')) + 1;
+  const process = spawnFixture({
+    stdoutChunks: [serialized.subarray(0, splitAt), serialized.subarray(splitAt)],
+  });
+  const driver = createMacOSVisionDriver({
+    platform: 'darwin',
+    spawnImpl: process.spawnImpl,
+  });
+
+  const extraction = await driver.extract(request(), {
+    signal: new AbortController().signal,
+  });
+
+  assert.equal(extraction.textBlocks[0].text, 'café');
 });
 
 test('adapter kills the Swift process when the engine aborts', async () => {

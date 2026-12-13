@@ -16,7 +16,8 @@ private enum HelperError: String, Error {
 }
 
 private struct Configuration {
-    let inputPath: String
+    let inputPath: String?
+    let stdinMime: String?
     let languages: [String]
 }
 
@@ -43,6 +44,7 @@ private struct Output: Codable {
 private func parseArguments() throws -> Configuration {
     let arguments = Array(CommandLine.arguments.dropFirst())
     var inputPath: String?
+    var stdinMime: String?
     var languages: [String] = []
     var index = 0
 
@@ -54,6 +56,16 @@ private func parseArguments() throws -> Configuration {
                 throw HelperError.invalidArguments
             }
             inputPath = arguments[index]
+        case "--stdin-mime":
+            index += 1
+            guard
+                index < arguments.count,
+                stdinMime == nil,
+                arguments[index] == "image/png" || arguments[index] == "image/jpeg"
+            else {
+                throw HelperError.invalidArguments
+            }
+            stdinMime = arguments[index]
         case "--language":
             index += 1
             guard index < arguments.count, !arguments[index].isEmpty else {
@@ -66,8 +78,14 @@ private func parseArguments() throws -> Configuration {
         index += 1
     }
 
-    guard let inputPath else { throw HelperError.invalidArguments }
-    return Configuration(inputPath: inputPath, languages: languages)
+    guard (inputPath == nil) != (stdinMime == nil) else {
+        throw HelperError.invalidArguments
+    }
+    return Configuration(
+        inputPath: inputPath,
+        stdinMime: stdinMime,
+        languages: languages
+    )
 }
 
 private func imageProperties(source: CGImageSource) throws -> (width: Int, height: Int) {
@@ -103,9 +121,22 @@ private func normalizedRegion(_ rectangle: CGRect) -> Region {
 }
 
 private func recognize(configuration: Configuration) throws -> Output {
-    let url = URL(fileURLWithPath: configuration.inputPath)
-    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-        throw HelperError.inputUnreadable
+    let source: CGImageSource
+    if let inputPath = configuration.inputPath {
+        let url = URL(fileURLWithPath: inputPath)
+        guard let fileSource = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            throw HelperError.inputUnreadable
+        }
+        source = fileSource
+    } else {
+        let data = FileHandle.standardInput.readDataToEndOfFile()
+        guard
+            !data.isEmpty,
+            let dataSource = CGImageSourceCreateWithData(data as CFData, nil)
+        else {
+            throw HelperError.inputUnreadable
+        }
+        source = dataSource
     }
     let properties = try imageProperties(source: source)
     guard let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {

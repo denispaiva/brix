@@ -29,6 +29,10 @@ const partialDriver = path.resolve(
   'fixtures/drivers/partial.mjs',
 );
 const slowDriver = path.resolve(testDirectory, 'fixtures/drivers/slow.mjs');
+const largePartialDriver = path.resolve(
+  testDirectory,
+  'fixtures/drivers/large-partial.mjs',
+);
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
 function requiredArgs() {
@@ -136,8 +140,22 @@ test('parser rejects malformed and unavailable secret bindings without exposing 
         {},
       ),
     (error) =>
-      error.code === 'missing_secret' && !error.message.includes('undefined'),
+      error.code === 'missing_secret' &&
+      !error.message.includes('undefined') &&
+      !error.message.includes('MISSING_ENV') &&
+      error.message.includes('apiKey'),
   );
+});
+
+test('parser preserves special logical secret names as own properties', () => {
+  const parsed = parseImageIntakeArgs(
+    [...requiredArgs(), '--secret', '__proto__=OCR_API_KEY'],
+    { OCR_API_KEY: 'secret-value' },
+  );
+
+  assert.equal(Object.hasOwn(parsed.secrets, '__proto__'), true);
+  assert.equal(parsed.secrets.__proto__, 'secret-value');
+  assert.equal(Object.hasOwn(parsed.secretBindingNames, '__proto__'), true);
 });
 
 test('runner reports invalid driver config as exit 2 without leaking secrets', async (t) => {
@@ -165,6 +183,29 @@ test('runner reports invalid driver config as exit 2 without leaking secrets', a
   assert.equal(code, 2);
   assert.match(stderr.join('\n'), /driver config/i);
   assert.equal(stderr.join('\n').includes('do-not-print-this'), false);
+});
+
+test('runner treats whitespace-only purpose as invalid request exit 2', async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'brix-image-cli-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await writeFile(path.join(directory, 'capture.png'), PNG_SIGNATURE);
+  const stderr = [];
+
+  const code = await runImageIntakeCli(
+    [
+      '--input', 'capture.png',
+      '--purpose', '   ',
+      '--driver', completeDriver,
+    ],
+    {
+      cwd: directory,
+      stdout: () => assert.fail('stdout must remain empty'),
+      stderr: (message) => stderr.push(message),
+    },
+  );
+
+  assert.equal(code, 2);
+  assert.match(stderr.join('\n'), /invalid_request/);
 });
 
 function runBin(args, { cwd, env = {} } = {}) {
@@ -275,6 +316,44 @@ test('real CLI returns 1 for partial extraction while preserving its capsule', a
   assert.equal(value.code, 1);
   assert.match(value.stdout, /^# Image intake capsule/m);
   assert.match(value.stdout, /> "partial"/);
+});
+
+test('real CLI flushes a large partial JSON result before exiting 1', async (t) => {
+  const directory = await cliWorkspace(t);
+
+  const value = await runBin(
+    [...binArgs(largePartialDriver), '--format=json'],
+    { cwd: directory },
+  );
+  const result = JSON.parse(value.stdout);
+
+  assert.equal(value.code, 1);
+  assert.equal(result.status, 'partial');
+  assert.equal(result.textBlocks[0].text.length, 1024 * 1024);
+});
+
+test('image intake ignores unrelated malformed project config', async (t) => {
+  const directory = await cliWorkspace(t);
+  await writeFile(path.join(directory, 'brix.config.json'), '{not json');
+
+  const value = await runBin([...binArgs(), '--format=json'], { cwd: directory });
+
+  assert.equal(value.code, 0);
+  assert.equal(JSON.parse(value.stdout).status, 'complete');
+});
+
+test('cache directory failures stay actionable at the CLI boundary', async (t) => {
+  const directory = await cliWorkspace(t);
+  await writeFile(path.join(directory, 'cache-is-a-file'), 'not a directory');
+
+  const value = await runBin(
+    [...binArgs(), '--cache-dir', 'cache-is-a-file'],
+    { cwd: directory },
+  );
+
+  assert.equal(value.code, 1);
+  assert.match(value.stderr, /cache_write_failed/);
+  assert.doesNotMatch(value.stderr, /unexpected_error/);
 });
 
 test('real CLI max-wait cuts a slow driver', async (t) => {

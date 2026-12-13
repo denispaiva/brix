@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, truncate, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, rm, truncate, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,6 +30,10 @@ import {
   resetCalls as resetSlowCalls,
 } from './fixtures/drivers/slow.mjs';
 import {
+  getCalls as getLateCalls,
+  resetCalls as resetLateCalls,
+} from './fixtures/drivers/late-valid.mjs';
+import {
   getCalls as getWriteCalls,
   resetCalls as resetWriteCalls,
 } from './fixtures/drivers/writes.mjs';
@@ -46,6 +51,7 @@ beforeEach(async () => {
   resetInvalidCalls();
   resetNetworkCalls();
   resetSlowCalls();
+  resetLateCalls();
   resetWriteCalls();
 });
 
@@ -257,6 +263,38 @@ test('un secreto reflejado literalmente por el driver se reemplaza antes de vali
   assert.equal(JSON.stringify(result).includes(secret), false);
 });
 
+test('los secretos reflejados como claves tampoco llegan al resultado ni a cache', async () => {
+  const inputPath = await writeImage('capture.png');
+  const cacheDir = path.join(tempDirectory, 'cache');
+  const secret = 'provider-secret-key-77';
+
+  const { result } = await intakeImage(
+    baseOptions(inputPath, {
+      driverPath: driverPath('secret-key-reflector'),
+      secrets: { apiKey: secret },
+      secretBindingNames: { apiKey: 'OCR_API_KEY' },
+      cacheDir,
+    }),
+  );
+  const serialized = JSON.stringify(result);
+
+  assert.equal(serialized.includes(secret), false);
+  assert.equal(Object.hasOwn(result.metrics.providerUsage, secret), false);
+  const entries = await import('node:fs/promises').then(({ readdir }) => readdir(cacheDir));
+  const cached = await import('node:fs/promises').then(({ readFile }) =>
+    readFile(path.join(cacheDir, entries[0]), 'utf8'));
+  assert.equal(cached.includes(secret), false);
+});
+
+test('una extracción no representable como JSON se rechaza en el límite del driver', async () => {
+  const inputPath = await writeImage('capture.png');
+
+  await assert.rejects(
+    intakeImage(baseOptions(inputPath, { driverPath: driverPath('invalid-json') })),
+    (error) => error.code === 'driver_output_invalid',
+  );
+});
+
 test('un error del driver no puede reflejar secretos en el diagnóstico', async () => {
   const inputPath = await writeImage('capture.png');
   const secret = 'diagnostic-secret-88';
@@ -271,6 +309,18 @@ test('un error del driver no puede reflejar secretos en el diagnóstico', async 
     ),
     (error) =>
       error.code === 'driver_failed' && !error.message.includes(secret),
+  );
+});
+
+test('un error seguro y accionable del driver cruza el límite sin detalles privados', async () => {
+  const inputPath = await writeImage('capture.png');
+
+  await assert.rejects(
+    intakeImage(baseOptions(inputPath, { driverPath: driverPath('actionable-error') })),
+    (error) =>
+      error.code === 'macos_vision_image_too_large' &&
+      /pixel limit/i.test(error.message) &&
+      !error.message.includes('private detail'),
   );
 });
 
@@ -290,6 +340,72 @@ test('el plazo corta un driver lento que ignora AbortSignal y no reintenta', asy
 
   assert.ok(Date.now() - startedAt < 250);
   assert.equal(getSlowCalls(), 1);
+});
+
+test('un cache miss que llega después del plazo no inicia el driver', async () => {
+  const inputPath = await writeImage('capture.png');
+
+  await assert.rejects(
+    intakeImage(
+      baseOptions(inputPath, {
+        driverPath: driverPath('late-valid'),
+        maxWaitMs: 20,
+        cacheDir: path.join(tempDirectory, 'cache'),
+      }),
+      {
+        readCachedResult: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          return { hit: false, result: null, capsule: null, diagnostic: null };
+        },
+      },
+    ),
+    (error) => error.code === 'driver_timeout',
+  );
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(getLateCalls(), 0);
+});
+
+test('una extracción válida que termina tarde no escribe cache después del plazo', async () => {
+  const inputPath = await writeImage('capture.png');
+  const cacheDir = path.join(tempDirectory, 'cache');
+
+  await assert.rejects(
+    intakeImage(baseOptions(inputPath, {
+      driverPath: driverPath('late-valid'),
+      maxWaitMs: 20,
+      cacheDir,
+    })),
+    (error) => error.code === 'driver_timeout',
+  );
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  assert.equal(getLateCalls(), 1);
+  await assert.rejects(access(cacheDir, constants.F_OK), /ENOENT/);
+});
+
+test('la lectura aplica el límite a los bytes reales aunque el archivo crezca', async () => {
+  const fakeHandle = {
+    offset: 0,
+    async stat() {
+      return { isFile: () => true, size: PNG_SIGNATURE.length };
+    },
+    async read(buffer) {
+      if (this.offset > MAX_INPUT_BYTES) return { bytesRead: 0 };
+      const bytesRead = Math.min(buffer.length, MAX_INPUT_BYTES + 1 - this.offset);
+      if (this.offset === 0) PNG_SIGNATURE.copy(buffer, 0);
+      this.offset += bytesRead;
+      return { bytesRead };
+    },
+    async close() {},
+  };
+
+  await assert.rejects(
+    intakeImage(baseOptions('/path/whose-size-changes.png'), {
+      openInput: async () => fakeHandle,
+    }),
+    (error) => error.code === 'input_too_large',
+  );
+  assert.equal(getCalls(), 0);
 });
 
 test('contenido con instrucciones permanece dato y no amplía el request', async () => {

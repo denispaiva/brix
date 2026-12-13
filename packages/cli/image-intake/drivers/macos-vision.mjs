@@ -1,11 +1,14 @@
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
+import { ImageIntakeDriverError } from '../errors.mjs';
+
 const SWIFT_PROGRAM = fileURLToPath(new URL('./macos-vision.swift', import.meta.url));
 const MAX_STDOUT_BYTES = 8 * 1024 * 1024;
+const MAX_STDERR_BYTES = 4096;
 
 function driverError(code) {
-  return new Error(code);
+  return new ImageIntakeDriverError(code);
 }
 
 function normalizedRegion(value) {
@@ -119,7 +122,15 @@ function languagesFromConfig(config) {
   return languages;
 }
 
-function runSwift({ spawnImpl, args, signal }) {
+const SWIFT_ERROR_CODES = new Map([
+  ['input_unreadable', 'macos_vision_input_unreadable'],
+  ['unsupported_image', 'macos_vision_unsupported_image'],
+  ['image_too_large', 'macos_vision_image_too_large'],
+  ['vision_failed', 'macos_vision_failed'],
+  ['output_failed', 'macos_vision_failed'],
+]);
+
+function runSwift({ spawnImpl, args, bytes, signal }) {
   if (signal?.aborted) return Promise.reject(driverError('macos_vision_aborted'));
 
   return new Promise((resolve, reject) => {
@@ -127,7 +138,7 @@ function runSwift({ spawnImpl, args, signal }) {
     try {
       child = spawnImpl('xcrun', args, {
         shell: false,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (error) {
       reject(
@@ -141,8 +152,10 @@ function runSwift({ spawnImpl, args, signal }) {
     }
 
     let settled = false;
-    let stdout = '';
+    const stdout = [];
+    const stderr = [];
     let stdoutBytes = 0;
+    let stderrBytes = 0;
     const finish = (error, value) => {
       if (settled) return;
       settled = true;
@@ -157,16 +170,23 @@ function runSwift({ spawnImpl, args, signal }) {
     signal?.addEventListener('abort', abort, { once: true });
 
     child.stdout.on('data', (chunk) => {
-      stdoutBytes += chunk.length;
+      const buffer = Buffer.from(chunk);
+      stdoutBytes += buffer.length;
       if (stdoutBytes > MAX_STDOUT_BYTES) {
         child.kill('SIGTERM');
         finish(driverError('macos_vision_invalid_output'));
         return;
       }
-      stdout += chunk;
+      stdout.push(buffer);
     });
-    // Drain stderr so the child cannot block; never include it in diagnostics.
-    child.stderr.on('data', () => {});
+    child.stderr.on('data', (chunk) => {
+      const buffer = Buffer.from(chunk);
+      stderrBytes += buffer.length;
+      if (stderrBytes <= MAX_STDERR_BYTES) stderr.push(buffer);
+    });
+    child.stdin.on('error', () => {
+      finish(driverError('macos_vision_failed'));
+    });
     child.on('error', (error) => {
       finish(
         driverError(
@@ -178,11 +198,15 @@ function runSwift({ spawnImpl, args, signal }) {
     });
     child.on('close', (code) => {
       if (code !== 0) {
-        finish(driverError('macos_vision_failed'));
+        const helperCode = stderrBytes <= MAX_STDERR_BYTES
+          ? Buffer.concat(stderr).toString('utf8').trim()
+          : '';
+        finish(driverError(SWIFT_ERROR_CODES.get(helperCode) ?? 'macos_vision_failed'));
         return;
       }
-      finish(null, stdout);
+      finish(null, Buffer.concat(stdout).toString('utf8'));
     });
+    child.stdin.end(bytes);
   });
 }
 
@@ -201,13 +225,14 @@ export function createMacOSVisionDriver({
       const args = [
         'swift',
         SWIFT_PROGRAM,
-        '--input',
-        request.inputPath,
+        '--stdin-mime',
+        request.mime,
         ...languages.flatMap((language) => ['--language', language]),
       ];
       const serialized = await runSwift({
         spawnImpl,
         args,
+        bytes: request.bytes,
         signal: context.signal,
       });
       return parseSwiftOutput(serialized, request);

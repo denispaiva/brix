@@ -110,8 +110,8 @@ export function parseImageIntakeArgs(argv, env = process.env) {
     throw invocationError('--max-wait must be a positive finite number');
   }
 
-  const secrets = {};
-  const secretBindingNames = {};
+  const secretEntries = new Map();
+  const bindingEntries = new Map();
   for (const binding of flags.get('secret') ?? []) {
     const equalsAt = binding.indexOf('=');
     if (equalsAt <= 0 || equalsAt === binding.length - 1) {
@@ -119,18 +119,21 @@ export function parseImageIntakeArgs(argv, env = process.env) {
     }
     const logicalName = binding.slice(0, equalsAt);
     const environmentName = binding.slice(equalsAt + 1);
-    if (Object.hasOwn(secrets, logicalName)) {
+    if (secretEntries.has(logicalName)) {
       throw invocationError(`Secret binding ${logicalName} was provided more than once`);
     }
     if (!Object.hasOwn(env, environmentName) || env[environmentName] === '') {
       throw invocationError(
-        `Environment variable ${environmentName} is unavailable`,
+        `Secret binding ${logicalName} is unavailable in the environment`,
         'missing_secret',
       );
     }
-    secrets[logicalName] = env[environmentName];
-    secretBindingNames[logicalName] = environmentName;
+    secretEntries.set(logicalName, env[environmentName]);
+    bindingEntries.set(logicalName, environmentName);
   }
+
+  const secrets = Object.fromEntries(secretEntries);
+  const secretBindingNames = Object.fromEntries(bindingEntries);
 
   return {
     inputPath,

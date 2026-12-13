@@ -25,7 +25,7 @@ function canonicalize(value, path, seen) {
       throw new TypeError(`${path} must contain only plain objects`);
     }
 
-    const result = {};
+    const result = Object.create(null);
     for (const key of Object.keys(value).sort()) {
       result[key] = canonicalize(value[key], `${path}.${key}`, seen);
     }
