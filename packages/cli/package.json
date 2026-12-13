@@ -35,7 +35,8 @@
     "src",
     "scoring",
     "finops",
-    "seeding"
+    "seeding",
+    "image-intake"
   ],
   "scripts": {
     "start": "node ./bin/brix.js",

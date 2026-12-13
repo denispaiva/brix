@@ -35,6 +35,6 @@ jobs:
         run: |
           cd packages/cli
           npm pack --dry-run --json > /tmp/pack.json
-          for dir in bin src scoring finops seeding; do
+          for dir in bin src scoring finops seeding image-intake; do
             node -e "const f=require('/tmp/pack.json')[0].files.map(x=>x.path); if(!f.some(p=>p.startsWith('$dir/'))){console.error('falta $dir/ en el paquete');process.exit(1)}"
           done

@@ -11,62 +11,77 @@ import { loadConfig } from '../src/lib/config.js';
 // proyecto > default embebido en cada comando.
 const { flags, positional } = parseFlags(process.argv.slice(2));
 const [command, subCommand] = positional;
-const config = loadConfig(process.cwd());
 
-if (command === 'tool' && subCommand === 'score') {
-  // Motor del Scoring Skill (registro de decisión 0003): reexports/decide, no un
-  // solo paquete por línea de comandos — ya no invoca a Gemini como subproceso, sino
-  // el mismo motor que /tool usa dentro de blends. `positional` corta en tres (comando,
-  // subcomando, target) y descarta el resto; acá se necesita todo lo que sigue de
-  // "score" tal cual (evaluate/decide y sus propios flags), así que se toma de
-  // process.argv en crudo en vez de reusar `positional`/`flags`.
-  const scoreArgv = process.argv.slice(2).slice(2);
-  if (scoreArgv.length === 0) {
-    console.error(
-      '❌ Error: falta el subcomando. Ejemplo: brix tool score evaluate --input evidencia.json',
-    );
-    process.exit(1);
-  }
-  await runScoreCli(scoreArgv, { cwd: process.cwd() });
-  if (process.exitCode) process.exit(process.exitCode);
-} else if (command === 'idea') {
-  await generateSpec(subCommand, {
-    defaultInput: config.idea?.defaultInput,
-    outDir: flags.outDir,
-    org: flags.org || config.idea?.org,
-  });
-} else if (command === 'graduate') {
-  await runGraduate(subCommand, {
-    defaultPath: config.graduate?.defaultPath,
-    branch: flags.branch || config.graduate?.branch,
-    remote: flags.remote || config.graduate?.remote,
-  });
-} else if (command === 'ci') {
-  await generateCiWorkflow({
-    watchPaths: flags.watch ? flags.watch.split(',') : config.ci?.watchPaths,
-    entrypoint: flags.entrypoint || config.ci?.entrypoint,
-  });
-} else if (command === 'seed') {
-  // Motor de sembrado (registro 0007). Como `tool score`, toma la cola de argv
-  // en crudo: sus flags son propios.
-  const { runSeedCli } = await import('../seeding/engine.mjs');
-  const code = await runSeedCli(process.argv.slice(2).slice(1), {
+if (command === 'image' && subCommand === 'intake') {
+  // Contrato propio y flags repetibles: reenvía la cola cruda posterior a
+  // "image intake" para no perder bindings --secret.
+  const { runImageIntakeCli } = await import('../image-intake/cli.mjs');
+  const code = await runImageIntakeCli(process.argv.slice(4), {
     cwd: process.cwd(),
   });
-  if (code) process.exit(code);
-} else if (command === 'finops') {
-  // Motor de FinOps (registro 0004). Como `seed`, toma la cola de argv en crudo.
-  const { runFinopsCli } = await import('../finops/engine.mjs');
-  const code = await runFinopsCli(process.argv.slice(3), {
-    cwd: process.cwd(),
-    config,
-  });
-  if (code) process.exit(code);
+  process.exitCode = code;
 } else {
-  console.log(`
+  const config = loadConfig(process.cwd());
+
+  if (command === 'tool' && subCommand === 'score') {
+    // Motor del Scoring Skill (registro de decisión 0003): reexports/decide, no un
+    // solo paquete por línea de comandos — ya no invoca a Gemini como subproceso, sino
+    // el mismo motor que /tool usa dentro de blends. `positional` corta en tres (comando,
+    // subcomando, target) y descarta el resto; acá se necesita todo lo que sigue de
+    // "score" tal cual (evaluate/decide y sus propios flags), así que se toma de
+    // process.argv en crudo en vez de reusar `positional`/`flags`.
+    const scoreArgv = process.argv.slice(2).slice(2);
+    if (scoreArgv.length === 0) {
+      console.error(
+        '❌ Error: falta el subcomando. Ejemplo: brix tool score evaluate --input evidencia.json',
+      );
+      process.exit(1);
+    }
+    await runScoreCli(scoreArgv, { cwd: process.cwd() });
+    if (process.exitCode) process.exit(process.exitCode);
+  } else if (command === 'idea') {
+    await generateSpec(subCommand, {
+      defaultInput: config.idea?.defaultInput,
+      outDir: flags.outDir,
+      org: flags.org || config.idea?.org,
+    });
+  } else if (command === 'graduate') {
+    await runGraduate(subCommand, {
+      defaultPath: config.graduate?.defaultPath,
+      branch: flags.branch || config.graduate?.branch,
+      remote: flags.remote || config.graduate?.remote,
+    });
+  } else if (command === 'ci') {
+    await generateCiWorkflow({
+      watchPaths: flags.watch ? flags.watch.split(',') : config.ci?.watchPaths,
+      entrypoint: flags.entrypoint || config.ci?.entrypoint,
+    });
+  } else if (command === 'seed') {
+    // Motor de sembrado (registro 0007). Como `tool score`, toma la cola de argv
+    // en crudo: sus flags son propios.
+    const { runSeedCli } = await import('../seeding/engine.mjs');
+    const code = await runSeedCli(process.argv.slice(2).slice(1), {
+      cwd: process.cwd(),
+    });
+    if (code) process.exit(code);
+  } else if (command === 'finops') {
+    // Motor de FinOps (registro 0004). Como `seed`, toma la cola de argv en crudo.
+    const { runFinopsCli } = await import('../finops/engine.mjs');
+    const code = await runFinopsCli(process.argv.slice(3), {
+      cwd: process.cwd(),
+      config,
+    });
+    if (code) process.exit(code);
+  } else {
+    console.log(`
 🔨 Brix CLI — Vibe Coding Governance OS (v0.1.0)
 
 Comandos disponibles:
+  brix image intake --input <imagen> --purpose <texto> --driver <ruta>
+      [--fields <a,b,c>] [--driver-config <json>]
+      [--secret <nombre=VARIABLE_ENTORNO>] [--context-stage pre_attach|post_attach|unknown]
+      [--format markdown|json] [--out <ruta>] [--cache-dir <ruta>]
+      [--allow-network] [--max-wait <segundos>]
   brix tool score evaluate --input <archivo>   Evidencia → score, borrador pending
       --dry-run               Muestra el reporte sin escribir nada
       --offline                Nunca toca la red: reutiliza el snapshot de comunidad vigente
@@ -98,5 +113,6 @@ Comandos disponibles:
 
 Configuración por proyecto: brix.config.json (o .brixrc.json) en la raíz del
 repo donde se invoca brix. Los flags tienen precedencia sobre el archivo.
-  `);
+    `);
+  }
 }
