@@ -10,6 +10,7 @@ import {
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import {
@@ -17,7 +18,7 @@ import {
   runImageIntakeCli,
 } from '../../packages/cli/image-intake/cli.mjs';
 
-const testDirectory = path.dirname(new URL(import.meta.url).pathname);
+const testDirectory = path.dirname(fileURLToPath(import.meta.url));
 const brixBin = path.resolve(testDirectory, '../../packages/cli/bin/brix.js');
 const completeDriver = path.resolve(
   testDirectory,

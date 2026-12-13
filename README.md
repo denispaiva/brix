@@ -2,7 +2,8 @@
 
 CLI de gobernanza del ecosistema Vibe Coding. Audita tooling con el motor del
 Scoring Skill, convierte notas informales en specs ejecutables, gradúa
-subcarpetas de un monorepo a repos independientes y genera el workflow de CI.
+subcarpetas de un monorepo a repos independientes, prepara imágenes de
+sesiones de trabajo y genera el workflow de CI.
 
 El nombre viene de los grados Brix: la medida del azúcar en el mosto que
 anticipa la calidad del vino antes de la cosecha.
@@ -45,6 +46,8 @@ Para trabajar en el repositorio: leer este documento y [AGENTS.md](AGENTS.md). L
 - Node.js 24 o superior.
 - `git`, para `brix graduate`.
 - Una API key de Gemini en `GEMINI_API_KEY`, para `brix idea`. `brix tool score` no la necesita — usa el motor del Scoring Skill, no Gemini.
+- Opcional: macOS con `xcrun swift`, para el driver OCR local de referencia.
+  El motor portable no depende de macOS ni descubre instalaciones OCR.
 
 ## Instalación
 
@@ -65,6 +68,7 @@ npm install --global ./packages/cli
 
 | Comando                                                                     | Qué hace                                                                                     |
 | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `brix image intake --input <imagen> --purpose <texto> --driver <ruta>`      | Convierte una imagen local en resultado canónico y cápsula Markdown mediante un driver explícito. |
 | `brix tool score evaluate --input <archivo>`                                | Evidencia real → score, borrador `pending`.                                                  |
 | `brix tool score decide --id <candidato> --status <estado> --by "<nombre>"` | Registra la decisión humana sobre una evaluación pendiente.                                  |
 | `brix idea <archivo.md>`                                                    | Convierte notas informales en un `SPEC.md` ejecutable.                                       |
@@ -81,6 +85,14 @@ npm install --global ./packages/cli
 
 | Comando               | Flag                                          | Efecto                                                               |
 | --------------------- | --------------------------------------------- | -------------------------------------------------------------------- |
+| `image intake`        | `--input / --purpose / --driver`               | Ruta local, propósito y módulo de driver; los tres son obligatorios. |
+| `image intake`        | `--fields <a,b,c>`                             | Campos cerrados solicitados al driver.                               |
+| `image intake`        | `--driver-config <json>`                       | Configuración no secreta explícita; participa en la identidad.       |
+| `image intake`        | `--secret <nombre=VARIABLE>`                   | Binding repetible a un secreto del entorno; el valor no se persiste. |
+| `image intake`        | `--context-stage <etapa>`                      | `pre_attach`, `post_attach` o `unknown`; nunca se infiere.           |
+| `image intake`        | `--format markdown|json` / `--out <ruta>`      | Markdown por defecto o JSON; `--out` crea sin sobrescribir.          |
+| `image intake`        | `--cache-dir <ruta>`                           | Reutiliza únicamente resultados completos con identidad exacta.     |
+| `image intake`        | `--allow-network` / `--max-wait <segundos>`    | Autoriza red declarada por el driver y limita la operación.          |
 | `tool score evaluate` | `--input <archivo>`                           | Archivo de evidencia a evaluar (obligatorio).                        |
 | `tool score evaluate` | `--dry-run`                                   | Muestra el reporte sin escribir nada.                                |
 | `tool score evaluate` | `--offline`                                   | Nunca toca la red: reutiliza el snapshot de comunidad vigente.       |
@@ -106,6 +118,41 @@ npm install --global ./packages/cli
 | `seed run`            | `--dry-run`                                   | Imprime el plan (modo, actores, pasos) sin acuñar nada.              |
 
 Los flags aceptan tanto `--flag valor` como `--flag=valor`.
+
+## Imágenes de sesiones de trabajo
+
+`brix image intake` recibe una ruta local y un driver elegido explícitamente;
+no busca adjuntos, OCR, MarkItDown, Tesseract ni instalaciones en el sistema.
+Por defecto escribe la cápsula Markdown en `stdout` y no persiste nada:
+
+```bash
+node packages/cli/bin/brix.js image intake \
+  --input ./captura.png \
+  --purpose 'extraer el código y el estado del error' \
+  --fields code,status \
+  --driver ./packages/cli/image-intake/drivers/macos-vision.mjs \
+  --driver-config ./vision-config.json \
+  --context-stage unknown
+```
+
+El driver de referencia usa Vision mediante Swift en macOS, no usa red y
+admite PNG/JPEG. Es opcional y no se selecciona automáticamente. Un archivo de
+configuración típico es `{"languages":["es-AR","en-US"]}`. Otros drivers
+pueden usar servicios remotos, pero deben declarar red y la invocación debe
+agregar `--allow-network`; una credencial se entrega por referencia, por
+ejemplo `--secret apiKey=OCR_API_KEY`, nunca como valor en el comando.
+
+Usá `--format json` para el resultado canónico, `--out <ruta>` para crear una
+salida privada sin sobrescribir, y `--cache-dir <ruta>` para reutilizar solo
+extracciones `complete`. El contenido OCR se conserva como dato no confiable,
+con inferencias, incertidumbres y regiones omitidas explícitas.
+
+La optimización de la primera llamada ocurre únicamente si el host invoca
+Brix antes de construir contexto y sustituye la imagen por la cápsula. La CLI
+y la skill [`brix-image-intake`](.agents/skills/brix-image-intake/SKILL.md) no
+interceptan adjuntos ya enviados: `post_attach` y `unknown` no permiten afirmar
+ahorro inicial, y `pre_attach` tampoco demuestra un porcentaje sin una
+medición equivalente del consumidor.
 
 `brix seed` no sabe de ningún producto: necesita `--driver <ruta>` al módulo que implementa el contrato (`vc/teyst/tools/gate-kit/driver.mjs` para Teyst). Los manifiestos quedan en `$BRIX_SEED_DIR` o `~/.brix/seed-runs/`, nunca en el repo.
 
@@ -185,6 +232,7 @@ packages/cli/
   scoring/                     motor de scoring de tooling y su política
   finops/                      validación y agregación de billing ledgers
   seeding/                     motor de escenarios de datos de prueba
+  image-intake/                motor, renderer, caché y drivers explícitos de imagen
 tests/                         pruebas de los motores y del cableado del CLI
 docs/decisions/                registros de decisión de Brix
 ```
