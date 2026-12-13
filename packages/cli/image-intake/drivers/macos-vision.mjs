@@ -82,12 +82,14 @@ function parseSwiftOutput(serialized, request) {
       ]),
     ),
     unprocessedRegions: [],
-    warnings: [],
+    warnings: [
+      'Text-only OCR cannot prove that all relevant text or visual facts were processed',
+    ],
     coverage: {
-      status: 'complete',
+      status: 'indeterminate',
       truncated: false,
       timedOut: false,
-      indeterminateFields: [],
+      indeterminateFields: [...request.fields],
     },
     metrics: {
       width: output.width,

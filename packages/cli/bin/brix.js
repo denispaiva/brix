@@ -77,10 +77,10 @@ if (command === 'image' && subCommand === 'intake') {
 🔨 Brix CLI — Vibe Coding Governance OS (v0.1.0)
 
 Comandos disponibles:
-  brix image intake --input <imagen> --purpose <texto> --driver <ruta>
+  brix image intake --input <imagen> --purpose <texto> --driver <ruta> --driver-sha256 <sha>
       [--fields <a,b,c>] [--driver-config <json>]
       [--secret <nombre=VARIABLE_ENTORNO>] [--context-stage pre_attach|post_attach|unknown]
-      [--format markdown|json] [--out <ruta>] [--cache-dir <ruta>]
+      [--format markdown|compact|json] [--out <ruta>] [--cache-dir <ruta>]
       [--allow-network] [--max-wait <segundos>]
   brix tool score evaluate --input <archivo>   Evidencia → score, borrador pending
       --dry-run               Muestra el reporte sin escribir nada
