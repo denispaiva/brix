@@ -27,11 +27,11 @@ function driver(options = {}) {
     observation,
     get run() { return run; },
     advance(ms) { now += ms; },
-    tick(overrides = {}) {
+    tick(overrides = {}, decision) {
       const party = run.phase === 'correction' ? input.corrector : actor;
       const result = step(JSON.parse(JSON.stringify(run)), {
         ...party, ...observation, ...overrides, now, messageId: run.messageId,
-      });
+      }, decision);
       run = result.run;
       return result;
     },
@@ -399,4 +399,147 @@ test('documented module import runs from clone root', () => {
   const doc = readFileSync(new URL('docs/agent-coordination.md', root), 'utf8');
   const [statement] = doc.match(/^import .*;$/m);
   execFileSync(process.execPath, ['--input-type=module', '-e', statement], { cwd: root, stdio: 'pipe' });
+});
+
+test('missing second reviewer compensates until create is granted for the new revision', () => {
+  const d = secondReview(['send', 'checkout', 'restore']);
+  d.observation.session = 'missing';
+  const restore = d.tick().command;
+  assert.equal(restore?.action, 'restore');
+  assert.equal(restore.sha, sha);
+  d.observation.ref = original;
+  assert.equal(d.tick().run.state, 'await-authorization');
+  d.run.authorizations.push({ ...nextGrant, actions: ['create'] });
+  const create = d.tick().command;
+  assert.equal(create.action, 'create');
+  assert.equal(create.sessionId, actor.sessionId);
+  assert.equal(create.sha, nextSha);
+  assert.equal(d.tick({ session: 'idle' }).command.action, 'checkout');
+});
+
+function awaiting(phase) {
+  const d = driver({ timeouts: { ack: 5, review: 10, correction: 20 } });
+  d.tick({ ref: original });
+  d.observation.ref = detached;
+  d.tick();
+  if (phase === 'correction') {
+    d.reply('changes');
+    d.observation.ref = { name: 'topic', sha };
+    d.tick();
+  }
+  d.reply('ack');
+  return d;
+}
+
+function release(d) {
+  return { action: 'release', messageId: d.run.messageId, lastMessageProcessed: d.run.lastMessageProcessed,
+    reason: 'no-final-response', evidenceRefs: ['fixture-inbox', 'fixture-session'] };
+}
+
+for (const phase of ['review', 'correction']) {
+  for (const session of ['idle', 'missing']) test('explicit release after ' + phase + ' deadline, session ' + session, () => {
+    const d = awaiting(phase);
+    const request = release(d);
+    const prior = structuredClone(d.run.evidence);
+    const participant = d.run.sessionId;
+    const limit = d.run.deadline;
+    d.observation.sha = nextSha;
+    d.observation.session = session;
+    d.advance(limit - 1);
+    assert.equal(d.tick({}, request).run.result, null);
+    d.advance(1);
+    assert.equal(d.tick().run.result, null);
+    assert.equal(d.tick({}, request).run.result, 'aborted');
+    const record = d.run.evidence.at(-1);
+    assert.deepEqual(d.run.evidence.slice(0, -1), prior);
+    assert.deepEqual(record.evidenceRefs, request.evidenceRefs);
+    assert.equal(record.reason, request.reason);
+    assert.equal(record.messageId, request.messageId);
+    assert.equal(record.sessionId, participant);
+    assert.equal(record.delivery, 'absent');
+    assert.equal(record.observedSha, nextSha);
+    assert.equal(d.run.sessionId, actor.sessionId);
+    assert.equal(d.run.cycle, 1);
+    assert.deepEqual(d.run.authorizations, input.authorizations);
+    d.observation.ref = detached;
+    const restore = d.tick().command;
+    assert.equal(restore.action, 'restore');
+    assert.equal(restore.sha, sha);
+    assert.deepEqual(restore.target, original);
+    d.observation.ref = original;
+    assert.equal(d.tick().run.state, 'done');
+    d.reply('approved');
+    assert.equal(d.run.result, 'aborted');
+    assert.equal(d.run.evidence.length, prior.length + 1);
+  });
+}
+
+test('release fails closed on uncertainty, contradictory observations and stale decisions', () => {
+  const d = awaiting('review');
+  d.advance(10);
+  const request = release(d);
+  for (const obs of [{ session: 'active' }, { session: 'running' }, { session: 'unknown' },
+    { delivery: 'received' }, { delivery: 'unknown' }, { reply: { id: 'unreconciled' } }]) {
+    assert.equal(d.tick(obs, request).diagnostic, 'release-precondition');
+    assert.equal(d.run.result, null);
+  }
+  for (const invalid of [{ messageId: 'prior' }, { lastMessageProcessed: null }, { evidenceRefs: [] }, { reason: '' }]) {
+    assert.equal(d.tick({}, { ...request, ...invalid }).diagnostic, 'release-precondition');
+    assert.equal(d.run.result, null);
+  }
+});
+
+test('correlated late correction wins over a concurrent release decision', () => {
+  const d = awaiting('correction');
+  d.advance(21);
+  d.tick({ sha: nextSha, ref: { name: 'topic', sha: nextSha }, delivery: 'received', reply: {
+    kind: 'corrected', id: 'late', runId: 'run', sessionId: 'fix', sha, newSha: nextSha,
+    cycle: 1, messageId: d.run.messageId, evidence: 'fixture-final',
+  } }, release(d));
+  assert.equal(d.run.sha, nextSha);
+  assert.equal(d.run.cycle, 2);
+  assert.equal(d.run.result, null);
+});
+
+test('late superseded checkout after confirmed restoration requires operator handoff', () => {
+  const d = secondReview(nextGrant.actions);
+  assert.equal(d.tick().command.action, 'checkout');
+  d.observation.sha = 'c'.repeat(40);
+  d.tick();
+  assert.equal(d.tick().command.action, 'restore');
+  assert.equal(d.tick({ ref: original }).run.state, 'done');
+  const late = d.tick({ ref: nextRef });
+  assert.equal(late.diagnostic, 'restore-ref-conflict');
+  assert.equal(late.command, null);
+  assert.equal(d.tick({ ref: original }).diagnostic, 'restore-ref-conflict');
+});
+
+test('a completed review of a superseded revision remains stale', () => {
+  const d = awaiting('review');
+  d.observation.sha = nextSha;
+  d.reply('approved', { id: 'late-review' });
+  assert.equal(d.run.result, 'stale');
+});
+
+test('explicit release at ACK timeout needs no Git or agent action', () => {
+  const d = driver();
+  d.tick();
+  d.advance(120000);
+  const result = d.tick({ session: 'missing' }, release(d));
+  assert.equal(result.run.result, 'aborted');
+  assert.equal(result.run.state, 'done');
+  assert.equal(result.command, null);
+});
+
+test('late ack on moved HEAD advances the applicable release deadline', () => {
+  const d = driver({ timeouts: { ack: 5, correction: 20 } });
+  d.tick();
+  d.reply('changes');
+  d.tick();
+  d.advance(5);
+  d.observation.sha = nextSha;
+  d.reply('ack');
+  assert.equal(d.run.state, 'acknowledged');
+  assert.equal(d.run.deadline, 25);
+  assert.equal(d.tick({}, release(d)).diagnostic, 'release-precondition');
 });

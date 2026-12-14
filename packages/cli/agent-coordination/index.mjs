@@ -62,7 +62,7 @@ function allowed(run, action, sha = run.sha) {
 
 // Caller commits the returned checkpoint by compare-and-swap before dispatch.
 // Driver rechecks these same predicates at execution and deduplicates operationId.
-export function step(checkpoint, obs) {
+export function step(checkpoint, obs, decision) {
   if (checkpoint.version !== version || !Number.isSafeInteger(obs.now) || obs.now < 0)
     throw new TypeError('invalid checkpoint version or clock');
   const run = structuredClone(checkpoint);
@@ -71,6 +71,11 @@ export function step(checkpoint, obs) {
       obs.workspaceId !== run.workspaceId || obs.sessionId !== run.sessionId ||
       obs.messageId !== run.messageId || obs.branch !== run.branch || !exactSha(obs.sha)) return outcome('incompatible-observation');
 
+  if (run.state === 'restore-ref-conflict' || (run.phase === 'review' && run.supersededCheckout &&
+      sameRef(obs.ref, run.supersededCheckout.target))) {
+    run.state = 'restore-ref-conflict';
+    return outcome('restore-ref-conflict');
+  }
   if (run.pending?.action === 'checkout' && sameRef(obs.ref, run.pending.target)) {
     run.checkedOutRef = run.pending.target;
     run.pending = null;
@@ -79,13 +84,40 @@ export function step(checkpoint, obs) {
   const valid = obs.delivery === 'received' && reply && reply.messageId === run.messageId &&
     reply.runId === run.runId && reply.sessionId === run.sessionId && reply.cycle === run.cycle &&
     reply.sha === run.sha && token(reply.id) && reply.id !== run.lastMessageProcessed;
+  const awaitingReply = !run.result && ['sent', 'acknowledged'].includes(run.state);
+  if (awaitingReply && valid && reply.kind === 'ack' && run.state === 'sent') {
+    run.lastMessageProcessed = reply.id;
+    run.state = 'acknowledged';
+    run.deadline = deadline(obs.now, run.timeouts[run.phase]);
+    return outcome('acknowledged');
+  }
+  if (decision !== undefined && !run.result && !valid) {
+    if (decision?.action !== 'release' || !awaitingReply || obs.now < run.deadline ||
+        !['idle', 'missing'].includes(obs.session) || obs.delivery !== 'absent' || reply != null ||
+        decision.messageId !== run.messageId || decision.lastMessageProcessed !== run.lastMessageProcessed ||
+        !token(decision.reason) || !Array.isArray(decision.evidenceRefs) || !decision.evidenceRefs.length ||
+        !Array.from(decision.evidenceRefs).every(token)) return outcome('release-precondition');
+    run.evidence.push({ kind: 'aborted', reason: decision.reason, evidenceRefs: [...decision.evidenceRefs],
+      messageId: run.messageId, lastMessageProcessed: run.lastMessageProcessed, cycle: run.cycle,
+      phase: run.phase, workspaceId: run.workspaceId, sessionId: run.sessionId, session: obs.session,
+      sha: run.sha, observedSha: obs.sha, delivery: obs.delivery, deadline: run.deadline, at: obs.now });
+    run.phase = 'review';
+    address(run);
+    run.result = 'aborted';
+    run.state = run.checkedOutRef ? 'restoring' : 'done';
+    return outcome('aborted');
+  }
   const correctedRevision = valid && run.phase === 'correction' && !run.result &&
     ['sent', 'acknowledged'].includes(run.state) && reply.kind === 'corrected' &&
     reply.newSha === obs.sha && obs.ref?.sha === obs.sha && obs.ref.name === run.branch &&
     obs.clean === true && obs.operation === 'none' && token(reply.evidence);
-  if (obs.sha !== run.sha && !correctedRevision && run.result !== 'stale') {
-    if (!run.result && run.phase === 'correction' && ['sent', 'acknowledged'].includes(run.state))
-      return outcome(obs.now < run.deadline ? 'await-correction-evidence' : 'timeout');
+  if (obs.sha !== run.sha && !correctedRevision && !['stale', 'aborted'].includes(run.result)) {
+    const completedReview = valid && run.phase === 'review' &&
+      ['changes', 'approved'].includes(reply.kind) && token(reply.evidence);
+    if (awaitingReply && !completedReview) {
+      if (obs.now >= run.deadline) return outcome('timeout');
+      return outcome(run.phase === 'correction' ? 'await-correction-evidence' : 'revision-changed');
+    }
     run.result = 'stale';
     run.state = run.checkedOutRef ? 'restoring' : 'done';
     run.phase = 'review';
@@ -95,8 +127,9 @@ export function step(checkpoint, obs) {
   const safe = obs.clean === true && obs.operation === 'none' && obs.canExecute === true &&
     obs.extraCost === 0 && validRef(obs.ref);
   function issue(action, target = null, sha = run.sha) {
-    if (!safe || !allowed(run, action, sha) ||
-        obs.session !== (action === 'create' ? 'missing' : 'idle')) return outcome('precondition');
+    const available = obs.session === 'missing' ? ['create', 'restore'].includes(action)
+      : obs.session === 'idle' && action !== 'create';
+    if (!safe || !allowed(run, action, sha) || !available) return outcome('precondition');
     const operationId = action === 'restore' ? JSON.stringify([run.messageId, action, sha])
       : JSON.stringify([run.messageId, action]);
     const pending = run.pending;
@@ -117,6 +150,7 @@ export function step(checkpoint, obs) {
   const preparing = run.state === 'ready' || run.state === 'await-authorization';
   const needsCheckout = run.phase === 'review' && validRef(obs.ref) && obs.ref.sha !== run.sha;
   const missingGrant = preparing && (!allowed(run, 'send') ||
+    (obs.session === 'missing' && !allowed(run, 'create')) ||
     (needsCheckout && (!allowed(run, 'checkout') || !allowed(run, 'restore'))));
   if (missingGrant && run.phase === 'correction') {
     run.state = 'await-authorization';
@@ -126,8 +160,12 @@ export function step(checkpoint, obs) {
     if (run.checkedOutRef && !sameRef(obs.ref, run.originalReviewerRef)) {
       if (!sameRef(obs.ref, run.checkedOutRef)) return outcome('restore-ref-conflict');
       run.state = run.result ? 'restoring' : 'await-authorization';
-      return issue('restore', run.originalReviewerRef, run.checkedOutRef.sha);
+      const pending = run.pending;
+      const restore = issue('restore', run.originalReviewerRef, run.checkedOutRef.sha);
+      if (restore.command && pending?.action === 'checkout') run.supersededCheckout = pending;
+      return restore;
     }
+    if (run.pending?.action === 'checkout') run.supersededCheckout = run.pending;
     run.checkedOutRef = null;
     run.pending = null;
     if (run.result) {
@@ -164,12 +202,6 @@ export function step(checkpoint, obs) {
       run.deadline = deadline(obs.now, run.timeouts.ack);
     }
     return sent;
-  }
-  if (valid && reply.kind === 'ack' && run.state === 'sent') {
-    run.lastMessageProcessed = reply.id;
-    run.state = 'acknowledged';
-    run.deadline = deadline(obs.now, run.timeouts[run.phase]);
-    return outcome('acknowledged');
   }
   if (valid && reply.kind === 'corrected' && reply.newSha !== undefined && reply.newSha !== obs.sha)
     return outcome('revision-mismatch');

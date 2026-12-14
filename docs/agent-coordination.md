@@ -53,6 +53,45 @@ contra rama y checkout. El siguiente ciclo conserva su número y presupuesto
 acumulados, y requiere permisos sobre el nuevo SHA. Un dictamen aprobado
 queda obsoleto al observar divergencia. La evidencia y los grants se conservan.
 
+## Liberar una espera vencida
+
+El consumidor puede cerrar su espera mediante el tercer argumento opcional de
+`step(checkpoint, observation, decision)`. La decisión procede del consumidor
+autenticado y se vincula a la solicitud y al último evento que había procesado.
+
+```js
+const decision = {
+  action: 'release',
+  messageId: checkpoint.messageId,
+  lastMessageProcessed: checkpoint.lastMessageProcessed,
+  reason: 'no-final-response',
+  evidenceRefs: ['fixture-session-status', 'fixture-delivery-lookup'],
+};
+```
+
+Antes de decidir, el driver reconcilia la sesión y las entregas para ese
+mensaje. En `sent` comprueba la ausencia de entrega y de respuesta pendiente.
+En `acknowledged` el ack ya consta en el checkpoint y la consulta comprende
+las entregas posteriores a ese evento. El silencio o un fallo de consulta
+se representan con `unknown`. La consulta y el guardado deben preservar el
+orden de los eventos. Si se confirma una respuesta durante la conciliación,
+el consumidor la presenta antes de confirmar la decisión.
+
+La liberación exige deadline vencido, sesión verificada `idle` o `missing`,
+`delivery: 'absent'`, ausencia de reply, motivo y referencias de evidencia.
+Una respuesta tardía válida tiene precedencia. Si falta una condición, el
+diagnóstico `release-precondition` permite volver a observar. El timeout por
+sí solo deja la espera abierta.
+
+Al aceptar, el núcleo registra el resultado terminal `aborted` y añade al
+historial el motivo, evidenceRefs, identidad del mensaje y participante, SHA
+solicitado y observado, estado de sesión, ausencia de entrega y tiempos.
+Conserva los grants, el ciclo y la evidencia previa. La primera transición
+solo libera la espera. Si hay un checkout confirmado, la siguiente observación
+corresponde al revisor para restaurar su ref bajo el grant original. Esta
+decisión carece de efectos sobre la ejecución del agente y de autoridad para
+aprobar, enviar mensajes, crear sesiones o cancelarlas.
+
 ## Ejecución y recuperación del consumidor
 
 1. Cargar el checkpoint y consultar estado, entrega y respuestas pendientes
@@ -91,9 +130,19 @@ confirmado bajo su grant de restore original. En ese comando sha identifica
 la revisión del checkout que se libera y observedSha la cabeza actual de la tarea.
 El driver sigue observando hasta confirmar originalReviewerRef. En
 await-authorization se conserva el ciclo con su evidencia y se retoma al agregar
-el grant aplicable. Todo efecto requiere sesión libre, checkout seguro y
-precondiciones vigentes al ejecutar. El driver nunca fuerza un checkout, cancela
+el grant aplicable. Si falta la sesión, crearla requiere además `create` para el
+SHA actual. Con la ausencia confirmada, `restore` opera sobre el workspace del
+revisor bajo el permiso de restauración previo. El driver verifica en el punto
+del efecto que el workspace esté libre, que la ref y la revisión coincidan y
+que se cumplan las demás precondiciones. El driver nunca fuerza un checkout, cancela
 sesiones, sobrescribe cambios ni hace push.
+
+Un checkout interrumpido puede aplicarse después de su restauración. Si se
+observa el destino de aquel checkout tras haberlo sustituido por la limpieza,
+`restore-ref-conflict` entrega el caso al operador para intervención humana.
+El operador reconcilia la operación pendiente y el estado real del workspace
+con la evidencia privada. El núcleo detiene la automatización en ese conflicto:
+no ofrece recuperación automática ni garantiza el orden de efectos externos.
 
 Un workspace organiza archivos y sesiones. La frontera de seguridad depende
 de permisos efectivos del proceso y aislamiento del almacenamiento. Los
