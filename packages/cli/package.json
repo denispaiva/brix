@@ -36,7 +36,8 @@
     "scoring",
     "finops",
     "seeding",
-    "image-intake"
+    "image-intake",
+    "agent-coordination"
   ],
   "scripts": {
     "start": "node ./bin/brix.js",

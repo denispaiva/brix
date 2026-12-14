@@ -33,6 +33,8 @@ Brix es el núcleo de capacidades técnicas de VCX, según VCX-D029. La denomina
 
 ## Capacidades objetivo y skills
 
+El [contrato agent-coordination.v1](docs/agent-coordination.md) coordina mensajes y revisiones por SHA mediante un núcleo ESM puro y un driver explícito del consumidor.
+
 La [capacidad de preparación de ideas](docs/idea-intake.md) documenta el requisito `/idea <texto o archivo>`: aplicar una plantilla, invocar preguntas asesinas y producir un Markdown revisable. Aún no está implementada y no equivale al generador de especificaciones `brix idea` del sistema existente.
 
 Las [interfaces de comandos](docs/commands.md) fijan `brix idea` = `/idea` y `brix council` = `/council`, con ayuda para completar parámetros. Son capacidades objetivo compartidas entre CLI y conversación; Blends coordina su uso dentro del recorrido. Las skills propias viven en `.agents/skills/`, la carpeta del estándar abierto que Codex descubre; `.claude/skills` es un symlink de directorio a esa carpeta para Claude Code, que no lee `.agents/skills`. Se descubren solo desde este directorio, y otro consumidor las copia con su procedencia, según VCX-D033.
