@@ -1,4 +1,6 @@
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { start, step } from '../../packages/cli/agent-coordination/index.mjs';
 
@@ -35,7 +37,7 @@ function driver(options = {}) {
     },
     reply(kind, extra = {}) {
       return this.tick({ delivery: 'received', reply: {
-        runId: run.runId, sha, cycle: run.cycle, messageId: run.messageId,
+        runId: run.runId, sha: run.sha, cycle: run.cycle, messageId: run.messageId,
         sessionId: run.phase === 'correction' ? 'fix' : 'review',
         id: 'response-' + run.messageId, kind, evidence: 'fixture-1', ...extra,
       } });
@@ -269,4 +271,132 @@ test('setup cannot create a session or move a ref for an unauthorized send', () 
   const d = driver({ authorizations: [{ ...input.authorizations[0], actions: ['create', 'checkout', 'restore'] }] });
   assert.equal(d.tick({ session: 'missing' }).command, null);
   assert.equal(d.tick({ ref: { name: 'prior', sha: 'd'.repeat(40) } }).command, null);
+});
+
+const original = { name: 'base', sha: 'd'.repeat(40) };
+const detached = { name: null, sha };
+const nextSha = 'b'.repeat(40);
+const nextRef = { name: null, sha: nextSha };
+const nextGrant = { ...input.authorizations[0], sha: nextSha };
+
+function secondReview(newActions) {
+  const d = driver();
+  d.tick({ ref: original });
+  d.observation.ref = detached;
+  assert.equal(d.tick().command.action, 'send');
+  d.reply('changes');
+  d.observation.ref = { name: 'topic', sha };
+  d.tick();
+  d.observation.sha = nextSha;
+  d.observation.ref = { name: 'topic', sha: nextSha };
+  d.reply('corrected', { newSha: nextSha });
+  d.observation.ref = detached;
+  if (newActions) d.run.authorizations.push({ ...nextGrant, actions: newActions });
+  return d;
+}
+
+for (const applied of [false, true]) test('second checkout recovery, applied=' + applied, () => {
+  const d = secondReview(nextGrant.actions);
+  const checkout = d.tick().command;
+  assert.equal(checkout.action, 'checkout');
+  assert.deepEqual(d.run.checkedOutRef, detached);
+  if (!applied) {
+    assert.equal(d.tick().command, null);
+    d.advance(120000);
+    assert.deepEqual(d.tick().command, checkout);
+  }
+  d.observation.ref = nextRef;
+  assert.equal(d.tick().command.action, 'send');
+  assert.deepEqual(d.run.checkedOutRef, nextRef);
+  d.reply('approved');
+  assert.deepEqual(d.tick().command.target, original);
+  assert.equal(d.tick({ ref: original }).run.state, 'done');
+});
+
+for (const applied of [false, true]) test('divergence during second checkout compensates observed revision, applied=' + applied, () => {
+  const d = secondReview(nextGrant.actions);
+  d.tick();
+  d.observation.sha = 'c'.repeat(40);
+  d.observation.ref = applied ? nextRef : detached;
+  d.tick();
+  const restore = d.tick().command;
+  assert.equal(restore?.action, 'restore');
+  assert.equal(restore.sha, d.observation.ref.sha);
+  assert.deepEqual(restore.target, original);
+});
+
+for (const actions of [[], ['send']]) test('missing new grant releases reviewer and resumes: ' + actions, () => {
+  const d = secondReview(actions);
+  const restore = d.tick().command;
+  assert.equal(restore?.action, 'restore');
+  assert.equal(restore.sha, sha);
+  assert.deepEqual(restore.target, original);
+  d.observation.ref = original;
+  assert.equal(d.tick().run.state, 'await-authorization');
+  assert.equal(d.tick().command, null);
+  d.run.authorizations.push(nextGrant);
+  assert.deepEqual(d.tick().command.target, nextRef);
+  d.observation.ref = nextRef;
+  assert.equal(d.tick().command.action, 'send');
+  d.reply('approved');
+  assert.equal(d.run.cycle, 2);
+  assert.deepEqual(d.run.evidence.map(e => e.kind), ['changes', 'corrected', 'approved']);
+  assert.notEqual(d.tick().command.operationId, restore.operationId);
+});
+
+test('late correction for changed head remains recoverable after deadline', () => {
+  const d = driver();
+  d.tick();
+  d.reply('changes');
+  d.tick();
+  d.reply('ack');
+  d.advance(1800001);
+  d.observation.sha = nextSha;
+  d.observation.ref = { name: 'topic', sha: nextSha };
+  assert.equal(d.tick({ session: 'active' }).diagnostic, 'timeout');
+  d.reply('corrected', { newSha: nextSha, sessionId: 'other' });
+  assert.equal(d.run.sha, sha);
+  d.reply('corrected', { newSha: nextSha, id: 'late-correction' });
+  assert.equal(d.run.result, null);
+  assert.equal(d.run.sha, nextSha);
+  assert.equal(d.run.cycle, 2);
+});
+
+for (const field of ['workspaceId', 'sessionId']) test('participants must have distinct ' + field, () => {
+  assert.throws(() => start({ ...input, reviewer: { ...actor, [field]: input.corrector[field] } }), TypeError);
+});
+
+test('maxCycles accepts only integers from one to three', () => {
+  for (const maxCycles of [1, 2, 3]) assert.equal(start({ ...input, maxCycles }).maxCycles, maxCycles);
+  for (const maxCycles of [0, 1.5, 4]) assert.throws(() => start({ ...input, maxCycles }), TypeError);
+});
+
+test('timeout configuration persists and controls retries and both phases', () => {
+  assert.deepEqual(start(input).timeouts, { ack: 120000, review: 900000, correction: 1800000 });
+  const timeouts = { ack: 5, review: 25, correction: 40 };
+  const d = driver({ timeouts });
+  const send = d.tick().command;
+  d.advance(4);
+  assert.equal(d.tick().command, null);
+  d.advance(1);
+  assert.deepEqual(d.tick().command, send);
+  d.reply('ack');
+  assert.equal(d.run.deadline, 30);
+  d.reply('changes', { id: 'change' });
+  d.tick();
+  d.reply('ack');
+  assert.equal(d.run.deadline, 45);
+});
+
+test('invalid timeout settings fail closed', () => {
+  for (const timeouts of [null, [], 'slow', { typo: 1 }, { ack: 0 }, { review: -1 },
+    { correction: 0.5 }, { ack: Number.MAX_SAFE_INTEGER + 1 }])
+    assert.throws(() => start({ ...input, timeouts }), TypeError);
+});
+
+test('documented module import runs from clone root', () => {
+  const root = new URL('../../', import.meta.url);
+  const doc = readFileSync(new URL('docs/agent-coordination.md', root), 'utf8');
+  const [statement] = doc.match(/^import .*;$/m);
+  execFileSync(process.execPath, ['--input-type=module', '-e', statement], { cwd: root, stdio: 'pipe' });
 });

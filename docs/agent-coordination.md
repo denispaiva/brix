@@ -1,27 +1,31 @@
 # agent-coordination.v1
 
-Brix publica un planificador ESM puro. El consumidor fija participantes, roles,
+Brix incluye un planificador ESM puro. El consumidor fija participantes, roles,
 presupuesto y grants. Cada llamada devuelve a lo sumo una intención ejecutable.
-El módulo se distribuye bajo `@denispaiva/brix-cli/agent-coordination/index.mjs`.
+Desde la raíz del clon, ejecutá `node --input-type=module` con el siguiente
+contenido en la entrada estándar para comprobar la interfaz.
 
 ```js
-import { start, step } from '@denispaiva/brix-cli/agent-coordination/index.mjs';
-
-const initial = start(request);
-const { run, diagnostic, command } = step(initial, observation);
+import { start, step } from './packages/cli/agent-coordination/index.mjs';
+console.log(typeof start, typeof step); // function function
 ```
 
 ## Entradas y estado
 
 `start` recibe runId único, repository, task, branch, sha hexadecimal completo,
 pr opcional (referencia textual), reviewer y corrector (workspaceId, sessionId y role),
-authorizations y maxCycles entero positivo (3 por defecto). Un runId identifica
+authorizations y maxCycles entero de 1 a 3 (3 por defecto). Revisor y corrector
+requieren sesiones y workspaces distintos. Un runId identifica
 una configuración inmutable. Para crear una sesión se entrega de antemano su ID
 estable. Un grant identifica authority, runId, repository, task, sha y actions.
 Cada acción autorizada se aplica a los participantes declarados en ese run.
 La autoridad que autentica el driver puede restringir aún más cada efecto.
 Los grants históricos se conservan. El consumidor solo agrega un grant tras
 recibir autorización explícita para la revisión correspondiente.
+
+`timeouts` acepta overrides en milisegundos de `ack` (120000), `review`
+(900000) y `correction` (1800000). El checkpoint guarda los tres valores
+efectivos. Solo se admiten enteros positivos seguros y claves conocidas.
 
 `step` recibe un checkpoint íntegro de este módulo y una observación fresca
 del driver. Versiones distintas requieren actualización explícita. Un checkpoint
@@ -42,8 +46,8 @@ incompatible devuelve un diagnóstico sin comando.
 | delivery, reply | absent confirmado, unknown o received. reply es un evento estructurado autenticado del participante |
 
 El evento incluye id único por evento, runId, sessionId, messageId, cycle, sha
-de la solicitud y kind. ack inicia la espera de revisión (15 min) o corrección
-(30 min). approved, changes y corrected incluyen evidence como referencia
+de la solicitud y kind. ack inicia la espera configurada de revisión o corrección.
+approved, changes y corrected incluyen evidence como referencia
 opaca. corrected sobre una revisión nueva también incluye newSha, verificable
 contra rama y checkout. El siguiente ciclo conserva su número y presupuesto
 acumulados, y requiere permisos sobre el nuevo SHA. Un dictamen aprobado
@@ -66,9 +70,11 @@ queda obsoleto al observar divergencia. La evidencia y los grants se conservan.
    reconciliación. La ausencia de respuesta por sí sola no acredita ausencia
    de entrega.
 4. Reobservar y entregar eventos en orden. Cada espera devuelve el control al
-   llamador. Tras 2 min sin ack solo un envío confirmado ausente en sesión
+   llamador. Vencida la espera de ack solo un envío confirmado ausente en sesión
    libre puede reintentarse una vez, con la misma identidad. Un timeout con
-   trabajo activo permite recuperar su respuesta posterior. Al agotarse el
+   trabajo activo permite recuperar su respuesta posterior. Si cambia la cabeza
+   durante una corrección pendiente, el timeout mantiene abierta la recepción
+   de corrected con identidad, evidencia, ref y nueva revisión verificables. Al agotarse el
    reintento o presupuesto de ciclos el consumidor informa el diagnóstico.
    Evitar sondeos inmediatos repetidos ante un estado sin cambios.
 
@@ -77,8 +83,16 @@ Los únicos comandos son create (misma identidad ausente), send, checkout
 observedSha, extraCostLimit y operationId. El driver comprueba que una rama
 original siga señalando al SHA registrado antes de restaurar y que el checkout
 aún pertenezca a esta operación. Ante conflicto devuelve control al operador.
-La recuperación de una ref requiere observaciones del workspace del revisor
-hasta confirmar la restauración. El driver nunca fuerza un checkout, cancela
+El checkpoint guarda el destino de checkout en pending. checkedOutRef representa
+el último checkout confirmado al observar nombre y SHA exactos. Si tras una
+interrupción aún se observa la ref de partida, el reintento conserva operationId.
+Cuando falte autorización para el siguiente SHA, el revisor compensa el checkout
+confirmado bajo su grant de restore original. En ese comando sha identifica
+la revisión del checkout que se libera y observedSha la cabeza actual de la tarea.
+El driver sigue observando hasta confirmar originalReviewerRef. En
+await-authorization se conserva el ciclo con su evidencia y se retoma al agregar
+el grant aplicable. Todo efecto requiere sesión libre, checkout seguro y
+precondiciones vigentes al ejecutar. El driver nunca fuerza un checkout, cancela
 sesiones, sobrescribe cambios ni hace push.
 
 Un workspace organiza archivos y sesiones. La frontera de seguridad depende
@@ -88,8 +102,7 @@ intención pendiente y referencias estructuradas necesarias para recuperar.
 El dictamen técnico se refiere al SHA evaluado. Merge, deploy y activación
 requieren sus propias decisiones.
 
-Las pruebas usan un driver sintético en memoria y reloj controlado. Blends
-define el método y los roles. Solera conserva el adaptador, la configuración,
-la evidencia privada y la prueba Claude–Codex. Conductor ejecuta y comunica.
-Vendimia aporta alcance y dependencias, Barenboim modelo y esfuerzo, Poda
-capacidad CI y Mirador observación. VCX aporta referencias documentales.
+Las pruebas usan un driver sintético en memoria y reloj controlado. Cada
+consumidor aporta su adaptador y verifica la interoperabilidad con sus
+proveedores. La configuración y la evidencia de esas ejecuciones quedan bajo
+su custodia.
