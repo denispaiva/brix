@@ -847,12 +847,14 @@ test('terminal grant denial rejects a late final with diagnostic and preserves v
   assert.equal(d.run.result,'denied');
 });
 
-test('an expired restore grant hands off the occupied workspace', () => {
+test('an expired restore grant cannot compensate after effective workspace permission is lost', () => {
   const d = driver({authorizations:[{...input.authorizations[0],actions:['checkout','send']},
     {...input.authorizations[0],actions:['restore'],expiresAt:10}]});
   d.tick({ref:original}); d.observation.ref = detached; d.tick(); d.reply('approved');
   d.advance(10);
-  assert.equal(d.tick().diagnostic,'restore-precondition');
+  assert.equal(d.tick({canExecute:false}).command,null);
+  d.advance(24*60*60_000);
+  assert.equal(d.tick({canExecute:false}).diagnostic,'restore-precondition');
   assert.equal(d.run.result,'conflict');
 });
 
@@ -955,4 +957,164 @@ test('a fresh rejected event cannot starve a close on a verified drained inbox',
   const reply = {messageId:d.run.messageId,runId:'run',sessionId:'review',cycle:1,sha,id:'fresh',kind:'approved'};
   const result = d.tick({delivery:'received',reply,inboxDrained:true},release(d));
   assert.deepEqual(result.run.evidence.slice(-2).map(e=>e.kind),['reply-rejected','aborted']);
+});
+
+function replaceWithdrawnCheckout(cycle) {
+  const d = cycle === 1 ? driver() : secondReview(nextGrant.actions);
+  if (cycle === 1) d.observation.ref = original;
+  const first = d.tick().command;
+  const withdrawn = receipt(d,'refused',{reason:'withdrawn-before-dispatch'});
+  const second = d.tick({effect:withdrawn}).command;
+  assert.equal(second.action,'checkout');
+  assert.notEqual(first.operationId,second.operationId);
+  assert.deepEqual(first.target,second.target);
+  return d;
+}
+
+for (const cycle of [1,2]) test('E1 replacement checkout visible before receipt, cycle ' + cycle, () => {
+  const d = replaceWithdrawnCheckout(cycle);
+  const pending = structuredClone(d.run.pending);
+  const confirmed = structuredClone(d.run.checkedOutRef);
+  d.observation.ref = pending.target;
+  const early = d.tick({effect:undefined});
+  assert.equal(early.diagnostic,'await-reconciliation');
+  assert.equal(early.command,null);
+  assert.deepEqual(d.run.pending,pending);
+  assert.deepEqual(d.run.checkedOutRef,confirmed);
+  const receiptCheckpoint = structuredClone(d.run);
+  const poll = step(receiptCheckpoint,{...d.observation,...actor,now:0,messageId:d.run.messageId});
+  const send = d.tick({effect:receipt(d,'applied')}).command;
+  assert.equal(send.action,'send');
+  assert.deepEqual(d.run.checkedOutRef,pending.target);
+  // A stale polling writer cannot overwrite the winner at the CAS boundary.
+  let stored = receiptCheckpoint;
+  function commit(expected, next) {
+    if (stored !== expected) return false;
+    stored = next;
+    return true;
+  }
+  assert.ok(commit(receiptCheckpoint,d.run));
+  assert.equal(poll.command,null);
+  assert.equal(commit(receiptCheckpoint,poll.run),false);
+  assert.equal(stored.pending.operationId,send.operationId);
+  d.reply('approved');
+  assert.deepEqual(d.tick().command.target,original);
+});
+
+test('E1 wrong workspace or old receipt cannot confirm a replacement', () => {
+  const d = replaceWithdrawnCheckout(1);
+  d.observation.ref = detached;
+  const pending = structuredClone(d.run.pending);
+  assert.equal(d.tick({workspaceId:'foreign'}).diagnostic,'incompatible-observation');
+  assert.equal(d.tick({effect:receipt(d,'applied',{operationId:'withdrawn'})}).diagnostic,'invalid-effect-receipt');
+  assert.deepEqual(d.run.pending,pending);
+  assert.equal(d.run.checkedOutRef,null);
+  assert.equal(d.tick({effect:receipt(d,'unknown')}).run.state,'handoff');
+});
+
+test('E1 receipt wait is bounded and never reissues checkout at the observed target', () => {
+  const d = replaceWithdrawnCheckout(1);
+  d.observation.ref = detached;
+  assert.equal(d.tick({effect:undefined}).diagnostic,'await-reconciliation');
+  d.advance(d.run.timeouts.ack);
+  const end = d.tick({effect:undefined});
+  assert.equal(end.run.state,'handoff');
+  assert.equal(end.command,null);
+});
+
+test('E1 withdrawn target observed during checkout towards a different target needs handoff', () => {
+  const actions = ['checkout','send','restore'];
+  const d = driver({authorizations:[{...input.authorizations[0],actions}]});
+  d.tick({ref:original});
+  d.tick({ref:original,session:'missing'});
+  d.tick(); // Review from an external branch already pointing to the requested SHA.
+  d.reply('changes');
+  d.tick();
+  d.observation.sha = nextSha;
+  d.observation.ref = {name:'topic',sha:nextSha};
+  d.reply('corrected',{newSha:nextSha});
+  d.run.authorizations.push(nextGrant);
+  d.observation.ref = {name:'topic',sha};
+  assert.deepEqual(d.tick().command.target,nextRef);
+  const late = d.tick({ref:detached,effect:undefined});
+  assert.equal(late.diagnostic,'restore-ref-conflict');
+  assert.equal(late.command,null);
+});
+
+const hour = 3_600_000;
+function expiringCheckout() {
+  const d = driver({authorizations:[
+    {...input.authorizations[0],actions:['checkout','send','create'],expiresAt:hour},
+    {...input.authorizations[0],actions:['restore'],expiresAt:hour},
+  ]});
+  assert.equal(d.tick({ref:original}).command.action,'checkout');
+  d.observation.ref = detached;
+  assert.equal(d.tick().command.action,'send');
+  return d;
+}
+
+for (const verdict of ['approved','stale','aborted']) test('E2 exact compensation after expiry: ' + verdict, () => {
+  const d = expiringCheckout();
+  d.reply('ack');
+  d.advance(verdict === 'aborted' ? 24*hour : 70*60_000);
+  if (verdict === 'stale') d.observation.sha = nextSha;
+  if (verdict === 'aborted') d.tick({}, {...release(d),action:'close',reason:'global-timeout'});
+  else d.reply('approved',{id:'final'});
+  assert.equal(d.run.result,verdict);
+  const restore = d.tick().command;
+  assert.equal(restore?.action,'restore');
+  assert.equal(restore.sha,sha);
+  assert.deepEqual(restore.expectedRef,detached);
+  assert.deepEqual(restore.target,original);
+  assert.equal(d.tick({ref:original}).run.state,'done');
+  assert.equal(d.run.result,verdict);
+});
+
+test('E2 expired authority cannot acquire, create, send or restore a changed ref', () => {
+  const grant = {...input.authorizations[0],expiresAt:hour};
+  for (const overrides of [{ref:original},{session:'missing'},{}]) {
+    const d = driver({authorizations:[grant]});
+    d.advance(hour);
+    assert.equal(d.tick(overrides).run.state,'await-authorization');
+  }
+  const missing = driver({authorizations:[{...grant,actions:['checkout','send']}]});
+  assert.equal(missing.tick({ref:original}).command,null);
+  const d = expiringCheckout();
+  d.advance(hour);
+  d.reply('approved');
+  const conflict = d.tick({ref:{name:'someone-else',sha}});
+  assert.equal(conflict.diagnostic,'restore-ref-conflict');
+  assert.equal(conflict.command,null);
+});
+
+test('E2 reacquisition captures its new base and cannot borrow expired restore authority', () => {
+  const d = secondReview([]);
+  d.tick();
+  d.tick({ref:original});
+  const newBase = {name:'another-base',sha:original.sha};
+  d.observation.ref = newBase;
+  d.run.authorizations.push({...nextGrant,actions:['checkout','send']});
+  assert.equal(d.tick().command,null);
+  d.run.authorizations.push({...nextGrant,actions:['restore'],expiresAt:hour});
+  assert.equal(d.tick().command.action,'checkout');
+  d.observation.ref = nextRef;
+  d.advance(hour);
+  // Receipt arrives after expiry. The pre-authorized compensation releases this occupation.
+  assert.equal(d.tick({effect:receipt(d,'applied')}).command.action,'send');
+  d.reply('approved',{id:'final'});
+  const restore = d.tick().command;
+  assert.equal(restore?.sha,nextSha);
+  assert.deepEqual(restore.target,newBase);
+  assert.deepEqual(d.run.originalReviewerRef,original);
+});
+
+test('E2 losing the historical restore grant cannot authorize a compensating command', () => {
+  const d = expiringCheckout();
+  d.advance(hour);
+  d.reply('approved');
+  // A damaged grant ledger retains only the grant for a different revision.
+  d.run.authorizations.splice(1,1,{...nextGrant,actions:['restore']});
+  const denied = d.tick();
+  assert.equal(denied.command,null);
+  assert.equal(denied.diagnostic,'restore-precondition');
 });

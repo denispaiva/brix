@@ -1,6 +1,7 @@
 # agent-coordination.v1
 
-Brix incluye un planificador ESM puro. El consumidor fija participantes, roles,
+Brix incluye un planificador ESM sin efectos externos que usa los módulos estándar
+`node:crypto` y `node:util` de Node.js. El consumidor fija participantes, roles,
 presupuesto y grants. Cada llamada devuelve a lo sumo una intención ejecutable.
 Desde la raíz del clon, ejecutá `node --input-type=module` con el siguiente
 contenido en la entrada estándar para comprobar la interfaz.
@@ -193,6 +194,12 @@ despacho futuro de esa clave. Esta prueba permite sustituir la intención.
 Una sesión ausente, una ref coincidente o el silencio del backend por sí solos
 no acreditan esa retirada.
 
+Si el checkout sustituto apunta al mismo destino y la ref llega antes del recibo,
+el núcleo conserva la intención hasta su plazo de ACK o el límite global.
+Solo el recibo `applied` del sustituto y la ref exacta confirman esa ocupación.
+Un recibo `unknown` en esa ref, otro destino o el vencimiento de la espera
+requieren conciliación humana. Una observación de otro workspace se descarta.
+
 Los únicos comandos son create (misma identidad ausente), send, checkout
 (detached al SHA exacto) y restore. Cada comando incluye expectedRef,
 observedSha, extraCostLimit y operationId. El driver comprueba que una rama
@@ -205,7 +212,15 @@ Cuando falte autorización para el siguiente SHA, el revisor compensa el checkou
 confirmado bajo su grant de restore original. En ese comando sha identifica
 la revisión del checkout que se libera y observedSha la cabeza actual de la tarea.
 El destino de restore es occupationRef, capturada al entrar en la ocupación
-actual. originalReviewerRef conserva la primera ref histórica. Después de
+actual. Al despachar checkout, el driver verifica que tanto checkout como
+restore estén autorizados en ese instante y guarda la intención junto al
+checkpoint. Tras el recibo, el par checkedOutRef y occupationRef del revisor
+registra el único movimiento inverso autorizado para esa ocupación del run.
+Aunque venza el grant, ese restore sigue disponible si el historial conserva
+el permiso del SHA ocupado y el driver verifica propiedad, ref y permisos
+efectivos al ejecutar. El recibo de restore consume la reserva. Cada nuevo
+checkout, create o send requiere sus propios permisos vigentes.
+originalReviewerRef conserva la primera ref histórica. Después de
 liberar el workspace, una nueva adquisición captura su ref limpia vigente. En
 await-authorization se conserva el ciclo con su evidencia y se retoma al agregar
 el grant aplicable. Si falta la sesión, crearla requiere además `create` para el

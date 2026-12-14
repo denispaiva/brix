@@ -35,11 +35,14 @@ export function start({ runId, repository, task, branch, sha, pr = null, reviewe
 }
 
 const grantFields = new Set(['runId','repository','task','sha','authority','actions','expiresAt']);
+function covers(g, run, action, sha) {
+  return g.runId === run.runId && g.sha === sha && g.repository === run.repository && g.task === run.task &&
+    Object.keys(g).every(key=>grantFields.has(key)) && g.actions.includes(action);
+}
+
 function allowed(run, action, now, sha = run.sha) {
-  return run.authorizations.some(g=>g?.runId === run.runId && g.sha === sha &&
-    g.repository === run.repository && g.task === run.task && id(g.authority) &&
-    Object.keys(g).every(key=>grantFields.has(key)) && Array.isArray(g.actions) && g.actions.includes(action) &&
-    (!Object.hasOwn(g,'expiresAt') || (clock(g.expiresAt) && now < g.expiresAt)));
+  return run.authorizations.some(g=>covers(g,run,action,sha) &&
+    (!Object.hasOwn(g,'expiresAt') || now < g.expiresAt));
 }
 
 export function step(checkpoint, obs, decision) {
@@ -107,8 +110,17 @@ export function step(checkpoint, obs, decision) {
     }
     run.pending = null;
   }
-  if (run.phase === 'review' && same(obs.ref,run.withdrawnTarget))
-    return handoff('restore-ref-conflict');
+  const atWithdrawnTarget = run.phase === 'review' && same(obs.ref,run.withdrawnTarget);
+  if (atWithdrawnTarget) {
+    const source = run.checkedOutRef ?? run.occupationRef;
+    if (run.pending?.action !== 'checkout' || obs.effect !== undefined || !safe || obs.session !== 'idle' ||
+        !source || obs.ref.name !== null || obs.ref.sha !== run.sha || obs.sha !== run.sha)
+      return handoff('restore-ref-conflict');
+    // Compare the whole replacement descriptor using the trusted ref from before dispatch.
+    const replacement = commandFor(run,{...obs,ref:source},'checkout',obs.ref,run.sha,run.generation);
+    if (replacement.fingerprint !== run.pending.fingerprint)
+      return handoff('restore-ref-conflict');
+  }
 
   const reply = obs.reply;
   const correlated = obs.delivery === 'received' && reply?.messageId === run.messageId &&
@@ -190,7 +202,16 @@ export function step(checkpoint, obs, decision) {
 
   function issue(action,target = null,sha = run.sha) {
     const available = obs.session === 'missing' ? ['create','restore'].includes(action) : obs.session === 'idle' && action !== 'create';
-    if (!available || !safe || !allowed(run,action,now,sha)) return out('precondition');
+    // Only a checkout issued with both grants and confirmed by receipt establishes this occupation.
+    // Its checkpoint reserves exactly the inverse move until the restore receipt consumes it.
+    if (action === 'restore') {
+      if (run.phase !== 'review' || !same(obs.ref,run.checkedOutRef) || run.checkedOutRef.sha !== sha ||
+          !same(target,run.occupationRef) || !run.authorizations.some(g=>covers(g,run,'restore',sha)))
+        return handoff('restore-precondition');
+    } else if (!allowed(run,action,now,sha) || (action === 'checkout' && !allowed(run,'restore',now,sha))) {
+      return out('precondition');
+    }
+    if (!available || !safe) return out('precondition');
     if (['send','create'].includes(action) && (!id(obs.provider) || !id(obs.model))) return out('unobserved-model');
     if (action === 'send' && !id(obs.contentDigest)) return out('missing-content-digest');
     const retry = run.pending !== null;
@@ -226,6 +247,8 @@ export function step(checkpoint, obs, decision) {
     (obs.session === 'missing' && !allowed(run,'create',now)) ||
     (needsCheckout && (!allowed(run,'checkout',now) || !allowed(run,'restore',now))));
   if (run.pending && !awaiting) {
+    if (atWithdrawnTarget)
+      return !expired && now < run.pending.retryAt ? out('await-reconciliation') : handoff('reconciliation-required');
     if (expired || (now >= run.pending.retryAt && run.attempt >= 2)) return handoff('reconciliation-required');
     if (!same(obs.ref,run.pending.command.expectedRef) || missingGrant || (!free && now >= run.pending.retryAt))
       return handoff('reconciliation-required');
@@ -242,7 +265,7 @@ export function step(checkpoint, obs, decision) {
       if (!same(obs.ref,run.checkedOutRef)) return handoff('restore-ref-conflict');
       run.state = 'restoring';
       if (!run.result) run.resumePhase ??= 'review';
-      if (!allowed(run,'restore',now,run.checkedOutRef.sha) || (expired && (!free || !safe)))
+      if (expired && (!free || !safe))
         return handoff('restore-precondition');
       return issue('restore',run.occupationRef,run.checkedOutRef.sha);
     }
