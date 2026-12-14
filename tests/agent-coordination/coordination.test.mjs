@@ -21,7 +21,7 @@ function driver(options = {}) {
     version: 'agent-coordination.v1', repository: 'demo', branch: 'topic', sha,
     clean: true, operation: 'none', compatible: true, extraCost: 0,
     session: 'idle', delivery: 'absent', provider: 'example', model: 'small',
-    ref: { name: 'topic', sha }, canExecute: true,
+    ref: { name: 'topic', sha }, canExecute: true, contentDigest: 'fixture-content-v1',
   };
   return {
     observation,
@@ -29,9 +29,20 @@ function driver(options = {}) {
     advance(ms) { now += ms; },
     tick(overrides = {}, decision) {
       const party = run.phase === 'correction' ? input.corrector : actor;
-      const result = step(JSON.parse(JSON.stringify(run)), {
-        ...party, ...observation, ...overrides, now, messageId: run.messageId,
-      }, decision);
+      const obs = { ...party, ...observation, ...overrides, now, messageId: run.messageId };
+      // Simulated outbox/receipts. Explicit overrides exercise ambiguous and failed backends.
+      if (run.pending && !Object.hasOwn(overrides, 'effect')) {
+        const { action, operationId, fingerprint, target } = run.pending;
+        const applied = action === 'create' ? obs.session !== 'missing'
+          : action === 'send' ? obs.delivery === 'received'
+          : target?.sha === obs.ref.sha && target?.name === obs.ref.name;
+        const fenced = !applied && ((action === 'checkout' && (obs.sha !== run.sha || obs.session === 'missing')) ||
+          (action === 'send' && decision && obs.delivery === 'absent' && !obs.reply && now >= run.deadline &&
+            decision.attempt === run.attempt && ['idle','missing'].includes(obs.session)));
+        obs.effect = { operationId, fingerprint, status: applied ? 'applied' : fenced ? 'refused' : 'unknown' };
+        if (fenced) obs.effect.reason = 'withdrawn-before-dispatch';
+      }
+      const result = step(JSON.parse(JSON.stringify(run)), obs, decision);
       run = result.run;
       return result;
     },
@@ -433,6 +444,7 @@ function awaiting(phase) {
 
 function release(d) {
   return { action: 'release', messageId: d.run.messageId, lastMessageProcessed: d.run.lastMessageProcessed,
+    generation: d.run.generation, attempt: d.run.attempt,
     reason: 'no-final-response', evidenceRefs: ['fixture-inbox', 'fixture-session'] };
 }
 
@@ -542,4 +554,405 @@ test('late ack on moved HEAD advances the applicable release deadline', () => {
   assert.equal(d.run.state, 'acknowledged');
   assert.equal(d.run.deadline, 25);
   assert.equal(d.tick({}, release(d)).diagnostic, 'release-precondition');
+});
+
+function receipt(d, status, extra = {}) {
+  const { operationId, fingerprint } = d.run.pending;
+  return { operationId, fingerprint, status, ...extra };
+}
+
+for (const cycle of [1, 2]) test('X1 reacquisition after a fenced checkout, cycle ' + cycle, () => {
+  const actions = ['send', 'checkout', 'restore'];
+  const d = cycle === 1 ? driver({ authorizations: [{ ...input.authorizations[0], actions }] }) : secondReview(actions);
+  if (cycle === 1) d.observation.ref = original;
+  const first = d.tick().command;
+  d.tick({ session: 'missing' });
+  if (cycle === 2) {
+    d.observation.ref = original;
+    d.tick({ session: 'missing' });
+  }
+  d.run.authorizations.push({ ...input.authorizations[0], sha: d.run.sha, actions: ['create'] });
+  assert.equal(d.tick({ session: 'missing' }).command.action, 'create');
+  const next = d.tick().command;
+  assert.equal(next.action, 'checkout');
+  assert.notEqual(first.operationId, next.operationId);
+  d.observation.ref = next.target;
+  assert.equal(d.tick().command.action, 'send');
+});
+
+test('X2/X4 compensating the same SHA twice executes four distinct Git effects', () => {
+  const d = driver({ authorizations: [{ ...input.authorizations[0], actions: ['send','checkout','restore'] }] });
+  d.observation.ref = original;
+  const first = d.tick().command;
+  d.observation.ref = detached;
+  const compensate = d.tick({ session: 'missing' }).command;
+  d.observation.ref = original;
+  d.tick({ session: 'missing' });
+  d.run.authorizations.push(input.authorizations[0]);
+  const second = d.tick().command;
+  d.observation.ref = detached;
+  d.tick();
+  d.advance(120000);
+  d.tick({}, release(d));
+  const final = d.tick().command;
+  assert.equal(new Set([first, compensate, second, final].map(c => c.operationId)).size, 4);
+});
+
+for (const session of ['idle','missing']) test('X3 release bound to attempt and retry window: ' + session, () => {
+  const d = driver({ timeouts: { ack: 5 } });
+  d.tick();
+  const old = release(d);
+  d.advance(5);
+  assert.equal(d.tick().command.action, 'send');
+  d.advance(1);
+  assert.equal(d.tick({ session }, release(d)).run.result, null);
+  d.advance(4);
+  assert.equal(d.tick({ session }, old).run.result, null);
+  assert.equal(d.tick({ session }, release(d)).run.result, 'aborted');
+});
+
+test('V1 create after loss of confirmed session has a fresh operationId', () => {
+  const d = driver();
+  d.observation.ref = original;
+  const first = d.tick({ session:'missing' }).command;
+  assert.equal(d.tick().command.action, 'checkout');
+  assert.notEqual(d.tick({ session:'missing' }).command.operationId, first.operationId);
+});
+
+for (const phase of ['review','correction']) test('V2/V3 deny compensates from ' + phase, () => {
+  const d = awaiting(phase);
+  d.run.authorizations.push({ ...input.authorizations[0], actions:['deny'] });
+  const decision = { ...release(d), action:'deny', reason:'permission-denied' };
+  assert.equal(d.tick({}, decision).run.result, 'denied');
+  d.observation.ref = detached;
+  assert.equal(d.tick().command.action, 'restore');
+});
+
+test('deny from await-authorization preserves historical grants and evidence', () => {
+  const d = driver({authorizations:[{ ...input.authorizations[0], actions:['deny'] }]});
+  assert.equal(d.tick().run.state, 'await-authorization');
+  assert.equal(d.tick({}, { ...release(d), action:'deny', reason:'permission-denied' }).run.result, 'denied');
+});
+
+for (const action of ['checkout','restore']) test('V5/V6 failed ' + action + ' produces actionable terminal', () => {
+  const d = driver();
+  d.observation.ref = original;
+  d.tick();
+  if (action === 'restore') {
+    d.observation.ref = detached;
+    d.tick();
+    d.reply('approved');
+    d.tick();
+  }
+  const outcome = d.tick({effect:receipt(d, action === 'checkout' ? 'failed' : 'refused')});
+  assert.equal(outcome.run.result, 'conflict');
+  assert.equal(outcome.command, null);
+});
+
+test('V7 new occupation restores its own base and preserves first historical ref', () => {
+  const d = secondReview([]);
+  d.tick();
+  d.observation.ref = original;
+  d.tick();
+  const external = {name:'user-branch', sha:'e'.repeat(40)};
+  d.observation.ref = external;
+  d.run.authorizations.push(nextGrant);
+  assert.equal(d.tick().command.action, 'checkout');
+  d.observation.ref = nextRef;
+  d.tick();
+  d.reply('approved');
+  assert.deepEqual(d.tick().command.target, external);
+  assert.deepEqual(d.run.originalReviewerRef, original);
+});
+
+test('V11 global and attempt budgets are bounded before dispatch', () => {
+  for (const options of [{ globalTimeoutMs:0 }, { globalTimeoutMs:Number.MAX_SAFE_INTEGER },
+    { timeouts:{review:Number.MAX_SAFE_INTEGER} }]) assert.throws(() => start({...input,...options}), TypeError);
+  const d = driver({ globalTimeoutMs:8,timeouts:{ack:5} });
+  d.tick();
+  d.advance(5);
+  assert.equal(d.tick().diagnostic, 'global-window-insufficient');
+  d.advance(3);
+  assert.equal(d.tick({}, {...release(d), action:'close', reason:'global-timeout'}).run.result, 'aborted');
+});
+
+for (const field of ['provider','model','contentDigest']) test('V16 retry with changed ' + field + ' fails closed', () => {
+  const d = driver();
+  d.tick();
+  d.advance(120000);
+  assert.equal(d.tick({[field]:'changed'}).run.result, 'conflict');
+});
+
+for (const invalid of ['evidence','dirty']) test('V17/V18 rejected reply deduplicated and releasable: ' + invalid, () => {
+  const d = driver();
+  d.tick();
+  d.observation.clean = invalid !== 'dirty';
+  const extra = invalid === 'dirty' ? {} : {evidence:null};
+  assert.equal(d.reply('approved', extra).diagnostic, 'reply-rejected');
+  d.reply('approved', extra);
+  assert.equal(d.run.evidence.filter(e=>e.kind==='reply-rejected').length,1);
+  d.advance(120000);
+  assert.equal(d.tick({},release(d)).run.result,'aborted');
+});
+
+test('lineage carries absolute cycle and parent evidence but no grants', () => {
+  const lineage = {parentRunId:'previous', firstCycle:4, parentEvidenceRefs:['fixture-parent']};
+  const d = driver({lineage,maxCycles:1});
+  assert.equal(d.run.cycle,4);
+  d.tick(); d.reply('changes');
+  assert.equal(d.run.result,'exhausted');
+  assert.deepEqual(d.run.lineage,lineage);
+  assert.throws(()=>start({...input,lineage:{...lineage,parentRunId:input.runId}}),TypeError);
+});
+
+test('validate frozen checkpoint and closed correlated receipt before dispatch', () => {
+  const d = driver();
+  const obs = {...d.observation,...actor,now:0,messageId:d.run.messageId};
+  assert.throws(()=>step({...d.run, extra:true},obs),TypeError);
+  assert.throws(()=>step({...d.run, timeouts:null},obs),TypeError);
+  d.tick();
+  for (const extra of [{ extra:true },{ status:'ok' },{ operationId:'foreign' },{ fingerprint:'foreign' }])
+    assert.equal(d.tick({effect:receipt(d,'unknown',extra)}).diagnostic,'invalid-effect-receipt');
+  assert.throws(()=>step({...d.run,pending:{...d.run.pending,action:'create'}},obs),TypeError);
+});
+
+test('driver CAS commits one generation before dispatch and deduplicates replay after crash', () => {
+  const d = driver();
+  const snapshot = structuredClone(d.run);
+  const obs = {...d.observation,...actor,now:0,messageId:snapshot.messageId};
+  const a = step(snapshot,obs), b = step(snapshot,{...obs,model:'other'});
+  assert.equal(a.command.operationId,b.command.operationId);
+  assert.notEqual(a.command.fingerprint,b.command.fingerprint);
+  let stored = snapshot;
+  const receipts = new Map();
+  function commit(expected, next) {
+    if (stored !== expected) return false;
+    stored = JSON.parse(JSON.stringify(next.run));
+    return true;
+  }
+  function execute(command) {
+    if (receipts.has(command.operationId)) {
+      assert.equal(receipts.get(command.operationId),command.fingerprint);
+      return false;
+    }
+    receipts.set(command.operationId,command.fingerprint);
+    return true;
+  }
+  assert.ok(commit(snapshot,a));
+  assert.equal(commit(snapshot,b),false);
+  assert.ok(execute(a.command));
+  assert.equal(execute(stored.pending.command),false);
+  assert.throws(()=>execute(b.command));
+});
+
+test('unknown checkout at target cannot be inferred applied; exhausted retry hands off', () => {
+  const d = driver();
+  d.observation.ref = original;
+  const first = d.tick().command;
+  d.advance(120000);
+  assert.deepEqual(d.tick().command,first);
+  d.advance(120000);
+  const end = d.tick({ref:detached,effect:receipt(d,'unknown')});
+  assert.equal(end.command,null);
+  assert.equal(end.run.result,'conflict');
+});
+
+test('awaiting correction permission releases the reviewer and permits explicit denial', () => {
+  const d = driver({authorizations:[
+    {...input.authorizations[0],actions:['send'],expiresAt:10}, {...input.authorizations[0],actions:['checkout','restore','deny']},
+  ]});
+  d.tick({ref:original});
+  d.observation.ref = detached;
+  d.tick();
+  d.reply('changes');
+  d.advance(10);
+  d.tick({ref:{name:'topic',sha}});
+  assert.equal(d.run.sessionId,actor.sessionId);
+  assert.equal(d.tick().command.action,'restore');
+  d.tick({ref:original});
+  assert.equal(d.run.sessionId,input.corrector.sessionId);
+  assert.equal(d.tick({}, {...release(d),action:'deny',reason:'permission-denied'}).run.result,'denied');
+});
+
+test('grant arriving while cleanup was blocked cannot skip the compensation', () => {
+  const d = secondReview([]);
+  d.tick({clean:false});
+  d.run.authorizations.push(nextGrant);
+  assert.equal(d.tick().command.action,'restore');
+});
+
+test('checkpoint rejects impossible terminal, sent without deadline, and phase/ownership corruption', () => {
+  const d = driver(); d.tick();
+  for (const change of [{state:'done'}, {deadline:null},{checkedOutRef:detached,occupationRef:null},
+    {globalDeadline:null},{generation:0},{evidence:[{kind:'invented',cycle:1}]}])
+    assert.throws(()=>step({...d.run,...change},{now:1}),/checkpoint/);
+});
+
+test('global close cannot automatically restore an uncertain send', () => {
+  const d = driver({globalTimeoutMs:200000});
+  d.tick({ref:original});
+  d.observation.ref = detached;
+  d.tick(); d.advance(200000);
+  const result = d.tick({effect:receipt(d,'unknown')},{...release(d),action:'close',reason:'global-timeout'});
+  assert.equal(result.command,null);
+  assert.equal(result.run.result,'conflict');
+  assert.deepEqual(result.run.checkedOutRef,detached);
+});
+
+for (const action of ['send','create','checkout','restore']) test('equivalent retry survives restart: ' + action, () => {
+  const d = driver();
+  if (action === 'create') d.observation.session = 'missing';
+  if (['checkout','restore'].includes(action)) d.observation.ref = original;
+  if (action === 'restore') {
+    d.tick();
+    d.observation.ref = detached;
+    d.tick();
+    d.reply('approved');
+  }
+  const first = d.tick().command;
+  d.advance(120000);
+  const retry = d.tick().command;
+  assert.equal(first.action,action);
+  assert.deepEqual(first,retry);
+  assert.equal(d.run.attempt,2);
+});
+
+test('a fenced undelivered send with changed content is a distinct bounded effect', () => {
+  const d = driver();
+  const first = d.tick().command;
+  d.advance(120000);
+  const withdrawn = () => receipt(d,'refused',{reason:'withdrawn-before-dispatch'});
+  const retry = d.tick({effect:withdrawn(),contentDigest:'fixture-revised'}).command;
+  assert.equal(retry?.generation,first.generation + 1);
+  assert.notEqual(retry.fingerprint,first.fingerprint);
+  assert.equal(d.run.attempt,2);
+  d.advance(120000);
+  assert.equal(d.tick({effect:withdrawn(),contentDigest:'fixture-third'}).command,null);
+});
+
+test('uncertain checkout observed at its target is never adopted on restart', () => {
+  const d = driver(); d.tick({ref:original});
+  const r = d.tick({ref:detached,effect:receipt(d,'unknown')});
+  assert.equal(r.command,null);
+  assert.equal(r.run.result,'conflict');
+  assert.equal(r.run.checkedOutRef,null);
+});
+
+test('terminal grant denial rejects a late final with diagnostic and preserves verdict', () => {
+  const d = driver({authorizations:[{...input.authorizations[0],actions:['deny']}]});
+  d.tick();
+  assert.equal(d.tick({}, {...release(d),action:'deny',reason:'free text'}).run.result,null);
+  d.tick({}, {...release(d),action:'deny',reason:'permission-denied'});
+  assert.equal(d.reply('approved').diagnostic,'late-after-close');
+  assert.equal(d.run.result,'denied');
+});
+
+test('an expired restore grant hands off the occupied workspace', () => {
+  const d = driver({authorizations:[{...input.authorizations[0],actions:['checkout','send']},
+    {...input.authorizations[0],actions:['restore'],expiresAt:10}]});
+  d.tick({ref:original}); d.observation.ref = detached; d.tick(); d.reply('approved');
+  d.advance(10);
+  assert.equal(d.tick().diagnostic,'restore-precondition');
+  assert.equal(d.run.result,'conflict');
+});
+
+test('a confirmed drained inbox can close on replay of an already rejected event', () => {
+  const d = driver();
+  d.tick();
+  const reply = {runId:'run',sessionId:'review',cycle:1,sha,messageId:d.run.messageId,id:'bad',kind:'approved'};
+  assert.equal(d.tick({delivery:'received',reply}).diagnostic,'reply-rejected');
+  d.advance(120000);
+  assert.equal(d.tick({delivery:'received',reply},release(d)).run.result,null);
+  assert.equal(d.tick({delivery:'received',reply,inboxDrained:true},release(d)).run.result,'aborted');
+});
+
+test('post-close reply cannot starve cleanup or restore a terminal verdict', () => {
+  const d = awaiting('review');
+  d.advance(10);
+  d.tick({},release(d));
+  const r = d.reply('approved');
+  assert.equal(r.run.result,'aborted');
+  assert.equal(r.command?.action,'restore');
+});
+
+test('reservation binds the initial SHA and rejects impossible resumed command state', () => {
+  assert.notEqual(start(input).configDigest,start({...input,sha:nextSha}).configDigest);
+  const d = driver(); d.tick();
+  assert.throws(()=>step({...d.run,state:'ready'},{now:1}),/checkpoint/);
+  assert.throws(()=>step({...d.run,pending:{...d.run.pending,retryAt:-1}},{now:1}),/checkpoint/);
+});
+
+test('contradictory applied create and missing session cannot create indefinitely', () => {
+  const d = driver(); d.tick({session:'missing'});
+  const r = d.tick({session:'missing',effect:receipt(d,'applied')});
+  assert.equal(r.command,null);
+  assert.equal(r.run.result,'conflict');
+});
+
+test('global deadline escalates even while a third party has moved the branch', () => {
+  const d = driver({globalTimeoutMs:12,timeouts:{ack:5}});
+  d.tick(); d.advance(12);
+  assert.equal(d.tick({sha:nextSha,session:'active',delivery:'unknown'}).diagnostic,'global-timeout');
+});
+
+test('restart refuses a backward clock without moving either deadline', () => {
+  const d = driver(); d.advance(100); d.tick();
+  const prior = structuredClone(d.run);
+  const r = step(prior,{...d.observation,...actor,now:99,messageId:prior.messageId});
+  assert.equal(r.diagnostic,'clock-regressed');
+  assert.deepEqual(r.run,prior);
+});
+
+test('per-message inbox cursor does not suppress a new session event with the same local id', () => {
+  const d = driver(); d.tick();
+  d.reply('changes',{id:'1'}); d.tick();
+  assert.equal(d.reply('ack',{id:'1'}).diagnostic,'acknowledged');
+});
+
+test('close with incomplete observation cannot emit a non-serializable audit record', () => {
+  const d = driver({authorizations:[{...input.authorizations[0],actions:['close']}]});
+  d.tick();
+  const r = d.tick({session:undefined,delivery:undefined},{...release(d),action:'close',reason:'owner-stop'});
+  assert.equal(r.diagnostic,'incompatible-observation');
+  assert.deepEqual(JSON.parse(JSON.stringify(r.run)),r.run);
+});
+
+test('stale verdict after confirmed restoration is explicitly diagnosed', () => {
+  const d = driver(); d.tick(); d.reply('approved');
+  assert.equal(d.tick({sha:nextSha}).diagnostic,'stale');
+});
+
+test('a nonpersistent qualifier cannot turn into an unrestricted grant after restart', () => {
+  for (const restriction of [{onlyRole:undefined},{expiresAt:undefined}])
+    assert.throws(()=>start({...input,authorizations:[{...input.authorizations[0],...restriction}]}),TypeError);
+});
+
+test('malformed terminal evidence fails validation even after a JSON round trip', () => {
+  const d = awaiting('review');
+  d.advance(10); d.tick({},release(d));
+  d.run.evidence.at(-1).delivery = 'invented';
+  assert.throws(()=>step(JSON.parse(JSON.stringify(d.run)),{now:10}),/checkpoint/);
+});
+
+test('wrong corrector ref ends the run and allows cleanup of its confirmed review checkout', () => {
+  const d = driver(); d.tick({ref:original}); d.observation.ref = detached;
+  d.tick(); d.reply('changes');
+  assert.equal(d.tick().run.result,'conflict');
+  assert.equal(d.tick().command.action,'restore');
+});
+
+test('superseded review with unacceptable evidence is recorded as rejected before closure', () => {
+  const d = awaiting('review');
+  d.observation.sha = nextSha;
+  d.observation.clean = false;
+  assert.equal(d.reply('approved',{id:'dirty-final'}).diagnostic,'reply-rejected');
+  assert.equal(d.run.result,null);
+});
+
+test('a fresh rejected event cannot starve a close on a verified drained inbox', () => {
+  const d = awaiting('review');
+  d.advance(10);
+  const reply = {messageId:d.run.messageId,runId:'run',sessionId:'review',cycle:1,sha,id:'fresh',kind:'approved'};
+  const result = d.tick({delivery:'received',reply,inboxDrained:true},release(d));
+  assert.deepEqual(result.run.evidence.slice(-2).map(e=>e.kind),['reply-rejected','aborted']);
 });

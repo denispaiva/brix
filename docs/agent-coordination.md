@@ -18,6 +18,9 @@ authorizations y maxCycles entero de 1 a 3 (3 por defecto). Revisor y corrector
 requieren sesiones y workspaces distintos. Un runId identifica
 una configuración inmutable. Para crear una sesión se entrega de antemano su ID
 estable. Un grant identifica authority, runId, repository, task, sha y actions.
+Un `expiresAt` opcional, en el mismo reloj que la observación, deja el grant
+inactivo al alcanzarse ese instante. El historial conserva el grant. Un
+calificador desconocido hace inaplicable el grant completo.
 Cada acción autorizada se aplica a los participantes declarados en ese run.
 La autoridad que autentica el driver puede restringir aún más cada efecto.
 Los grants históricos se conservan. El consumidor solo agrega un grant tras
@@ -25,12 +28,37 @@ recibir autorización explícita para la revisión correspondiente.
 
 `timeouts` acepta overrides en milisegundos de `ack` (120000), `review`
 (900000) y `correction` (1800000). El checkpoint guarda los tres valores
-efectivos. Solo se admiten enteros positivos seguros y claves conocidas.
+efectivos. Cada plazo admite entre 1 y 86400000 ms. `globalTimeoutMs` vale
+86400000 ms por defecto y admite hasta 604800000 ms (siete días). Estos son
+límites técnicos para acotar la espera automática. La primera observación
+compatible fija globalDeadline, que persiste al reiniciar. El driver usa un
+reloj no decreciente, en milisegundos seguros con margen de siete días para
+sumas. Cada despacho de send renueva el plazo de ACK de ese intento. Un ACK
+correlacionado abre el plazo de la fase, limitado por globalDeadline. Con
+`global-window-insufficient` o `global-timeout` el consumidor detiene los
+sondeos automáticos y puede conciliar o pedir el cierre.
+
+Un run posterior puede declarar `lineage: { parentRunId, firstCycle,
+parentEvidenceRefs }`. El padre debe estar cerrado y su compensación resuelta
+por el consumidor. El nuevo runId requiere sus propios grants. firstCycle
+indica el primer ciclo absoluto (al menos 2 con lineage) y maxCycles cuenta
+solo los ciclos locales. El consumidor comprueba la continuidad con el padre,
+reserva el presupuesto de excepciones y deduplica su consumo. Las referencias
+opacas del padre y de cada dictamen pueden identificar una revisión integral,
+el registro consolidado de hallazgos, sus causas y regresiones, los cambios
+de estado de esos hallazgos y la decisión de escalamiento.
 
 `step` recibe un checkpoint íntegro de este módulo y una observación fresca
 del driver. Versiones distintas requieren actualización explícita. Un checkpoint
 de otra versión o un reloj inválido provoca TypeError. Una observación
-incompatible devuelve un diagnóstico sin comando.
+incompatible devuelve un diagnóstico sin comando. El formato persistido es
+`version: 'agent-coordination.v1', schema: 1`. El validador del módulo
+comprueba al entrar los campos del checkpoint, su configuración, direcciones,
+límites, estados y huella de la intención pendiente. Los prototipos previos
+al esquema requieren conciliación manual de cualquier efecto abierto antes
+de iniciar otro run. El consumidor protege la integridad del checkpoint en
+su almacenamiento. Una huella calculable localmente sirve para comparar
+contenido y carece de valor como credencial.
 
 | Campo observado | Significado |
 | --- | --- |
@@ -39,9 +67,12 @@ incompatible devuelve un diagnóstico sin comando.
 | workspaceId, sessionId, messageId | Destinatario y mensaje consultados, tomados del checkpoint |
 | ref | Ref real del participante, con name (null para detached HEAD) y sha |
 | clean, operation | Árbol e índice sin cambios, incluidos archivos sin seguimiento, y operación Git en curso (none si está libre) |
-| session | idle, active o missing confirmado para ese ID. Incertidumbre bloquea efectos |
+| session | idle, active, running, missing o unknown para ese ID. Incertidumbre bloquea efectos |
 | canExecute, extraCost | Permiso efectivo y costo incremental garantizado para la operación. Solo true y cero habilitan efectos |
 | provider, model | Identidad efectiva observada. Al consumir una respuesta corresponde a quien la produjo |
+| contentDigest | Huella opaca del contenido inmutable de send, calculada y verificada por el consumidor. create solo crea la sesión vacía |
+| effect | Recibo del efecto pendiente, correlacionado por operationId y fingerprint |
+| inboxDrained | true solo tras verificar que se agotó la consulta posterior a una respuesta rechazada |
 | now | Tiempo en milisegundos, comparable entre llamadas y reinicios |
 | delivery, reply | absent confirmado, unknown o received. reply es un evento estructurado autenticado del participante |
 
@@ -64,6 +95,8 @@ const decision = {
   action: 'release',
   messageId: checkpoint.messageId,
   lastMessageProcessed: checkpoint.lastMessageProcessed,
+  generation: checkpoint.generation,
+  attempt: checkpoint.attempt,
   reason: 'no-final-response',
   evidenceRefs: ['fixture-session-status', 'fixture-delivery-lookup'],
 };
@@ -83,7 +116,24 @@ Una respuesta tardía válida tiene precedencia. Si falta una condición, el
 diagnóstico `release-precondition` permite volver a observar. El timeout por
 sí solo deja la espera abierta.
 
-Al aceptar, el núcleo registra el resultado terminal `aborted` y añade al
+Un evento correlacionado inaceptable se registra una vez como `reply-rejected`
+con su ID y código, y avanza el cursor. Se puede liberar tras una nueva consulta
+vacía o en la misma observación de un rechazo, nuevo o repetido, con inboxDrained verificado. Si el
+envío aún figura pendiente, hace falta conciliar su recibo. La mera ausencia
+en la bandeja de respuestas no descarta un envío encolado.
+
+Las decisiones usan motivos cerrados y los mismos campos de correlación del
+ejemplo. `deny / permission-denied` exige un grant deny. `close / owner-stop`
+exige un grant close. `close / global-timeout` exige el vencimiento global.
+Aplican también al preparar la sesión y en await-authorization. Con actividad
+o efectos inciertos, el cierre registra la decisión y deja un conflicto con
+la evidencia necesaria para resolución humana. Un recibo de entrega o un
+mensaje tardío válido se procesa antes de decidir el cierre. La entrega
+posterior al cierre se diagnostica con `late-after-close` cuando el run
+ya está limpio. Si queda una compensación pendiente, esta conserva prioridad.
+
+Una liberación o cierre seguro registra `aborted`. Una denegación segura
+registra `denied`. El núcleo añade al
 historial el motivo, evidenceRefs, identidad del mensaje y participante, SHA
 solicitado y observado, estado de sesión, ausencia de entrega y tiempos.
 Conserva los grants, el ciclo y la evidencia previa. La primera transición
@@ -94,7 +144,9 @@ aprobar, enviar mensajes, crear sesiones o cancelarlas.
 
 ## Ejecución y recuperación del consumidor
 
-1. Cargar el checkpoint y consultar estado, entrega y respuestas pendientes
+1. Reservar runId una sola vez, vinculándolo a configDigest y al registro
+   persistido. Una colisión con otra configuración se rechaza. Cargar el
+   checkpoint y consultar estado, entrega y respuestas pendientes
    para su identidad exacta. Tras una interrupción, buscar la respuesta
    existente antes de intentar otro envío. El driver autentica permisos, origen
    y modelo por metadatos externos al texto del mensaje.
@@ -105,6 +157,15 @@ aprobar, enviar mensajes, crear sesiones o cancelarlas.
    checkpoint, identidad, permisos, costo incremental cero, estado de la
    sesión y precondiciones Git en el punto del efecto. El driver serializa
    operaciones por workspace y deduplica operationId incluso tras un fallo.
+   La generación identifica un efecto lógico dentro de runId. fingerprint
+   es SHA-256 del descriptor JSON con claves ordenadas, incluidos generación,
+   acción, destinatario, revisión, ref esperada, destino, modelo/proveedor y
+   contentDigest según la acción. Guardar y comparar la huella junto a la
+   clave. Una misma clave con otro contenido se rechaza. Un reintento del
+   efecto pendiente conserva exactamente el comando. Otra adquisición o
+   compensación recibe una nueva generación. Ante dos escritores solo el que
+   ganó el CAS puede despachar. El backend debe deduplicar atómicamente con
+   el efecto o permitir conciliar su resultado antes de repetir.
    Si el backend carece de esa garantía, una entrega incierta requiere
    reconciliación. La ausencia de respuesta por sí sola no acredita ausencia
    de entrega.
@@ -117,18 +178,35 @@ aprobar, enviar mensajes, crear sesiones o cancelarlas.
    reintento o presupuesto de ciclos el consumidor informa el diagnóstico.
    Evitar sondeos inmediatos repetidos ante un estado sin cambios.
 
+El recibo tiene forma cerrada `{ operationId, fingerprint, status }`.
+`applied` confirma el efecto y se contrasta con la ref para checkout y restore.
+`refused` y `failed` certifican rechazo o fallo definitivo sin efectos
+parciales. Un backend con resultado parcial devuelve `unknown`. Un recibo
+omitido mantiene la incertidumbre. Una respuesta autenticada para ese envío
+también acredita entrega. Tras dos intentos sin confirmación se requiere
+conciliación. Un recibo malformado o de otra operación devuelve
+`invalid-effect-receipt` y requiere corregir la observación antes de volver a invocar.
+
+Solo para `refused`, el motivo opcional `withdrawn-before-dispatch` certifica
+que el driver retiró la intención de la cola de forma durable e impidió todo
+despacho futuro de esa clave. Esta prueba permite sustituir la intención.
+Una sesión ausente, una ref coincidente o el silencio del backend por sí solos
+no acreditan esa retirada.
+
 Los únicos comandos son create (misma identidad ausente), send, checkout
 (detached al SHA exacto) y restore. Cada comando incluye expectedRef,
 observedSha, extraCostLimit y operationId. El driver comprueba que una rama
 original siga señalando al SHA registrado antes de restaurar y que el checkout
 aún pertenezca a esta operación. Ante conflicto devuelve control al operador.
 El checkpoint guarda el destino de checkout en pending. checkedOutRef representa
-el último checkout confirmado al observar nombre y SHA exactos. Si tras una
+el último checkout confirmado por recibo y observación exacta. Si tras una
 interrupción aún se observa la ref de partida, el reintento conserva operationId.
 Cuando falte autorización para el siguiente SHA, el revisor compensa el checkout
 confirmado bajo su grant de restore original. En ese comando sha identifica
 la revisión del checkout que se libera y observedSha la cabeza actual de la tarea.
-El driver sigue observando hasta confirmar originalReviewerRef. En
+El destino de restore es occupationRef, capturada al entrar en la ocupación
+actual. originalReviewerRef conserva la primera ref histórica. Después de
+liberar el workspace, una nueva adquisición captura su ref limpia vigente. En
 await-authorization se conserva el ciclo con su evidencia y se retoma al agregar
 el grant aplicable. Si falta la sesión, crearla requiere además `create` para el
 SHA actual. Con la ausencia confirmada, `restore` opera sobre el workspace del
@@ -137,12 +215,15 @@ del efecto que el workspace esté libre, que la ref y la revisión coincidan y
 que se cumplan las demás precondiciones. El driver nunca fuerza un checkout, cancela
 sesiones, sobrescribe cambios ni hace push.
 
-Un checkout interrumpido puede aplicarse después de su restauración. Si se
-observa el destino de aquel checkout tras haberlo sustituido por la limpieza,
-`restore-ref-conflict` entrega el caso al operador para intervención humana.
-El operador reconcilia la operación pendiente y el estado real del workspace
-con la evidencia privada. El núcleo detiene la automatización en ese conflicto:
-no ofrece recuperación automática ni garantiza el orden de efectos externos.
+Una ref ambigua, una contradicción entre recibo y checkout, un restore
+rechazado o un efecto incierto que agotó los intentos pueden requerir
+intervención. En handoff el resultado es conflict y se conserva la intención
+pendiente si existe. El operador bloquea nuevos despachos para esa generación,
+concilia el recibo y el estado real del workspace, y registra la resolución
+con evidencia en su ámbito. Una operación posterior requiere nueva autoridad
+y un nuevo run. El resultado terminal del padre se conserva. Los cambios de
+revisión durante una espera dan `revision-moved` o `timeout`. Un dictamen
+sobre una revisión que perdió vigencia da `stale`.
 
 Un workspace organiza archivos y sesiones. La frontera de seguridad depende
 de permisos efectivos del proceso y aislamiento del almacenamiento. Los

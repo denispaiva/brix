@@ -1,234 +1,285 @@
-// Public, side-effect-free checkpoint and driver protocol.
-const version = 'agent-coordination.v1';
-const defaultTimeouts = { ack: 120_000, review: 900_000, correction: 1_800_000 };
+// Pure planner. The adapter owns the atomic checkpoint/outbox and authenticated observations.
+import { version, defaults, day, id, shaId, integer, clock, ref, same, refs, digest, config,
+  participant, validGrants, validLineage, commandFor, validateCheckpoint, validReceipt } from './protocol.mjs';
 
-function timeoutSettings(overrides) {
-  if (!overrides || Object.getPrototypeOf(overrides) !== Object.prototype ||
-      Reflect.ownKeys(overrides).some(key => !Object.hasOwn(defaultTimeouts, key) ||
-        !Number.isSafeInteger(overrides[key]) || overrides[key] <= 0))
-    throw new TypeError('invalid timeouts');
-  return { ...defaultTimeouts, ...overrides };
-}
-
-function deadline(now, delay) {
-  const end = now + delay;
-  if (!Number.isSafeInteger(end)) throw new TypeError('deadline exceeds safe clock range');
-  return end;
-}
-
-const token = value => typeof value === 'string' && value.length > 0 && value.length <= 512;
-const exactSha = value => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
-const validRef = ref => ref && exactSha(ref.sha) && (ref.name === null || token(ref.name));
-const sameRef = (a, b) => a?.name === b?.name && a?.sha === b?.sha;
-
-function party(input) {
-  const { workspaceId, sessionId, role } = input ?? {};
-  if (![workspaceId, sessionId, role].every(token)) throw new TypeError('invalid participant');
-  return { workspaceId, sessionId, role };
-}
-
-function address(run) {
-  const actor = run.phase === 'correction' ? run.corrector : run.reviewer;
-  Object.assign(run, actor);
-  run.messageId = JSON.stringify([run.runId, run.sha, run.cycle, run.phase, actor.sessionId]);
+function address(run, phase) {
+  run.phase = phase;
+  Object.assign(run, phase === 'review' ? run.reviewer : run.corrector);
+  const messageId = JSON.stringify([run.runId,run.sha,run.cycle,phase,run.sessionId]);
+  if (run.messageId !== messageId) run.lastMessageProcessed = null;
+  run.messageId = messageId;
   run.pending = null;
+  run.withdrawnSend = false;
+  run.attempt = 0;
   run.deadline = null;
   run.state = 'ready';
 }
 
 export function start({ runId, repository, task, branch, sha, pr = null, reviewer, corrector,
-  authorizations, maxCycles = 3, timeouts = {} }) {
-  if (![runId, repository, task, branch].every(token) || !exactSha(sha) ||
-      !Number.isSafeInteger(maxCycles) || maxCycles < 1 || maxCycles > 3 || !Array.isArray(authorizations) ||
-      !(pr === null || token(pr))) throw new TypeError('invalid coordination request');
-  const run = { version, runId, repository, task, branch, sha, pr, maxCycles, timeouts: timeoutSettings(timeouts),
-    reviewer: party(reviewer), corrector: party(corrector), authorizations: structuredClone(authorizations),
-    phase: 'review', cycle: 1, result: null, lastMessageProcessed: null, evidence: [],
-    originalReviewerRef: null, checkedOutRef: null, provider: null, model: null };
-  if (run.reviewer.workspaceId === run.corrector.workspaceId || run.reviewer.sessionId === run.corrector.sessionId)
-    throw new TypeError('participants require distinct workspaces and sessions');
-  address(run);
+  authorizations, maxCycles = 3, timeouts = {}, globalTimeoutMs = day, lineage = null }) {
+  if (![runId,repository,task,branch].every(id) || !shaId(sha) || !(pr === null || id(pr)) ||
+      !participant(reviewer) || !participant(corrector) || !integer(maxCycles,1,3) ||
+      !validGrants(authorizations) || !validLineage(lineage,runId,maxCycles) ||
+      !timeouts || Object.getPrototypeOf(timeouts) !== Object.prototype ||
+      Reflect.ownKeys(timeouts).some(key=>!Object.hasOwn(defaults,key)))
+    throw new TypeError('invalid coordination request');
+  const run = structuredClone({ version, schema:1, runId, repository, task, branch, sha, initialSha:sha, pr,
+    maxCycles, lineage, timeouts:{...defaults,...timeouts}, globalTimeoutMs, globalDeadline:null, lastObservedAt:null,
+    reviewer, corrector, authorizations, cycle:lineage?.firstCycle ?? 1, generation:0,
+    result:null, lastMessageProcessed:null, evidence:[], originalReviewerRef:null, occupationRef:null,
+    checkedOutRef:null, withdrawnTarget:null, resumePhase:null, provider:null, model:null });
+  address(run,'review');
+  run.configDigest = digest(config(run));
+  validateCheckpoint(run);
   return run;
 }
 
-// v1 grants cover one immutable run configuration and exact revision. Reject
-// unknown qualifiers instead of accidentally interpreting a narrower grant as broad.
-const grantFields = new Set(['runId', 'repository', 'task', 'sha', 'authority', 'actions']);
-function allowed(run, action, sha = run.sha) {
-  return run.authorizations.some(grant => grant?.runId === run.runId && grant.sha === sha &&
-    grant.repository === run.repository && grant.task === run.task && token(grant.authority) &&
-    Object.keys(grant).every(field => grantFields.has(field)) && Array.isArray(grant.actions) && grant.actions.includes(action));
+const grantFields = new Set(['runId','repository','task','sha','authority','actions','expiresAt']);
+function allowed(run, action, now, sha = run.sha) {
+  return run.authorizations.some(g=>g?.runId === run.runId && g.sha === sha &&
+    g.repository === run.repository && g.task === run.task && id(g.authority) &&
+    Object.keys(g).every(key=>grantFields.has(key)) && Array.isArray(g.actions) && g.actions.includes(action) &&
+    (!Object.hasOwn(g,'expiresAt') || (clock(g.expiresAt) && now < g.expiresAt)));
 }
 
-// Caller commits the returned checkpoint by compare-and-swap before dispatch.
-// Driver rechecks these same predicates at execution and deduplicates operationId.
 export function step(checkpoint, obs, decision) {
-  if (checkpoint.version !== version || !Number.isSafeInteger(obs.now) || obs.now < 0)
-    throw new TypeError('invalid checkpoint version or clock');
+  validateCheckpoint(checkpoint);
+  if (!clock(obs?.now)) throw new TypeError('invalid clock');
   const run = structuredClone(checkpoint);
-  const outcome = (diagnostic, command = null) => ({ run, diagnostic, command });
+  const out = (diagnostic,command = null) => ({run,diagnostic,command});
   if (obs.version !== version || obs.compatible !== true || obs.repository !== run.repository ||
-      obs.workspaceId !== run.workspaceId || obs.sessionId !== run.sessionId ||
-      obs.messageId !== run.messageId || obs.branch !== run.branch || !exactSha(obs.sha)) return outcome('incompatible-observation');
-
-  if (run.state === 'restore-ref-conflict' || (run.phase === 'review' && run.supersededCheckout &&
-      sameRef(obs.ref, run.supersededCheckout.target))) {
-    run.state = 'restore-ref-conflict';
-    return outcome('restore-ref-conflict');
+      obs.branch !== run.branch || obs.workspaceId !== run.workspaceId || obs.sessionId !== run.sessionId ||
+      obs.messageId !== run.messageId || !shaId(obs.sha) ||
+      !['idle','missing','active','running','unknown'].includes(obs.session) ||
+      !['received','absent','unknown'].includes(obs.delivery)) return out('incompatible-observation');
+  const now = obs.now;
+  if (run.lastObservedAt !== null && now < run.lastObservedAt) return out('clock-regressed');
+  run.lastObservedAt = now;
+  run.globalDeadline ??= now + run.globalTimeoutMs;
+  const expired = now >= run.globalDeadline;
+  const free = ['idle','missing'].includes(obs.session);
+  const safe = obs.clean === true && obs.operation === 'none' && obs.extraCost === 0 &&
+    obs.canExecute === true && ref(obs.ref);
+  const awaiting = ['sent','acknowledged'].includes(run.state);
+  function record(kind, details) {
+    run.evidence.push({kind,cycle:run.cycle,messageId:run.messageId,sha:run.sha,phase:run.phase,
+      workspaceId:run.workspaceId,sessionId:run.sessionId,...details});
   }
-  if (run.pending?.action === 'checkout' && sameRef(obs.ref, run.pending.target)) {
-    run.checkedOutRef = run.pending.target;
-    run.pending = null;
-  }
-  const reply = obs.reply;
-  const valid = obs.delivery === 'received' && reply && reply.messageId === run.messageId &&
-    reply.runId === run.runId && reply.sessionId === run.sessionId && reply.cycle === run.cycle &&
-    reply.sha === run.sha && token(reply.id) && reply.id !== run.lastMessageProcessed;
-  const awaitingReply = !run.result && ['sent', 'acknowledged'].includes(run.state);
-  if (awaitingReply && valid && reply.kind === 'ack' && run.state === 'sent') {
-    run.lastMessageProcessed = reply.id;
-    run.state = 'acknowledged';
-    run.deadline = deadline(obs.now, run.timeouts[run.phase]);
-    return outcome('acknowledged');
-  }
-  if (decision !== undefined && !run.result && !valid) {
-    if (decision?.action !== 'release' || !awaitingReply || obs.now < run.deadline ||
-        !['idle', 'missing'].includes(obs.session) || obs.delivery !== 'absent' || reply != null ||
-        decision.messageId !== run.messageId || decision.lastMessageProcessed !== run.lastMessageProcessed ||
-        !token(decision.reason) || !Array.isArray(decision.evidenceRefs) || !decision.evidenceRefs.length ||
-        !Array.from(decision.evidenceRefs).every(token)) return outcome('release-precondition');
-    run.evidence.push({ kind: 'aborted', reason: decision.reason, evidenceRefs: [...decision.evidenceRefs],
-      messageId: run.messageId, lastMessageProcessed: run.lastMessageProcessed, cycle: run.cycle,
-      phase: run.phase, workspaceId: run.workspaceId, sessionId: run.sessionId, session: obs.session,
-      sha: run.sha, observedSha: obs.sha, delivery: obs.delivery, deadline: run.deadline, at: obs.now });
-    run.phase = 'review';
-    address(run);
-    run.result = 'aborted';
+  function finish(result) {
+    address(run,'review');
+    run.resumePhase = null;
+    run.result = result;
     run.state = run.checkedOutRef ? 'restoring' : 'done';
-    return outcome('aborted');
+    return out(result);
   }
-  const correctedRevision = valid && run.phase === 'correction' && !run.result &&
-    ['sent', 'acknowledged'].includes(run.state) && reply.kind === 'corrected' &&
-    reply.newSha === obs.sha && obs.ref?.sha === obs.sha && obs.ref.name === run.branch &&
-    obs.clean === true && obs.operation === 'none' && token(reply.evidence);
-  if (obs.sha !== run.sha && !correctedRevision && !['stale', 'aborted'].includes(run.result)) {
-    const completedReview = valid && run.phase === 'review' &&
-      ['changes', 'approved'].includes(reply.kind) && token(reply.evidence);
-    if (awaitingReply && !completedReview) {
-      if (obs.now >= run.deadline) return outcome('timeout');
-      return outcome(run.phase === 'correction' ? 'await-correction-evidence' : 'revision-changed');
-    }
-    run.result = 'stale';
-    run.state = run.checkedOutRef ? 'restoring' : 'done';
-    run.phase = 'review';
-    Object.assign(run, run.reviewer);
-    return outcome('revision-changed');
+  function handoff(reason) {
+    record('handoff',{reason,operationId:run.pending?.operationId ?? null,priorResult:run.result});
+    run.result = 'conflict';
+    run.state = 'handoff';
+    return out(reason);
   }
-  const safe = obs.clean === true && obs.operation === 'none' && obs.canExecute === true &&
-    obs.extraCost === 0 && validRef(obs.ref);
-  function issue(action, target = null, sha = run.sha) {
-    const available = obs.session === 'missing' ? ['create', 'restore'].includes(action)
-      : obs.session === 'idle' && action !== 'create';
-    if (!safe || !allowed(run, action, sha) || !available) return outcome('precondition');
-    const operationId = action === 'restore' ? JSON.stringify([run.messageId, action, sha])
-      : JSON.stringify([run.messageId, action]);
-    const pending = run.pending;
-    if (pending?.operationId === operationId) {
-      if (obs.now < pending.retryAt || pending.attempts >= 2) return outcome('await-reconciliation');
-    }
-    const command = { version, action, operationId, target, runId: run.runId, repository: run.repository,
-      task: run.task, pr: run.pr, sha, branch: run.branch, role: run.role, phase: run.phase,
-      workspaceId: run.workspaceId, sessionId: run.sessionId, messageId: run.messageId,
-      cycle: run.cycle, observedSha: obs.sha, expectedRef: { name: obs.ref.name, sha: obs.ref.sha }, extraCostLimit: 0 };
-    run.pending = { operationId, action,
-      attempts: pending?.operationId === operationId ? pending.attempts + 1 : 1,
-      retryAt: deadline(obs.now, run.timeouts.ack) };
-    if (action === 'checkout') Object.assign(run.pending, { target, expectedRef: command.expectedRef });
-    return outcome('dispatch', command);
-  }
+  if (run.state === 'handoff') return out(obs.reply ? 'late-after-close' : run.evidence.at(-1).reason);
 
-  const preparing = run.state === 'ready' || run.state === 'await-authorization';
-  const needsCheckout = run.phase === 'review' && validRef(obs.ref) && obs.ref.sha !== run.sha;
-  const missingGrant = preparing && (!allowed(run, 'send') ||
-    (obs.session === 'missing' && !allowed(run, 'create')) ||
-    (needsCheckout && (!allowed(run, 'checkout') || !allowed(run, 'restore'))));
-  if (missingGrant && run.phase === 'correction') {
-    run.state = 'await-authorization';
-    return outcome('await-authorization');
-  }
-  if (run.result || missingGrant || run.pending?.action === 'restore') {
-    if (run.checkedOutRef && !sameRef(obs.ref, run.originalReviewerRef)) {
-      if (!sameRef(obs.ref, run.checkedOutRef)) return outcome('restore-ref-conflict');
-      run.state = run.result ? 'restoring' : 'await-authorization';
-      const pending = run.pending;
-      const restore = issue('restore', run.originalReviewerRef, run.checkedOutRef.sha);
-      if (restore.command && pending?.action === 'checkout') run.supersededCheckout = pending;
-      return restore;
-    }
-    if (run.pending?.action === 'checkout') run.supersededCheckout = run.pending;
-    run.checkedOutRef = null;
-    run.pending = null;
-    if (run.result) {
-      run.state = 'done';
-      return outcome('complete');
-    }
-    if (missingGrant) {
-      run.state = 'await-authorization';
-      return outcome('await-authorization');
-    }
-  }
-  if (preparing) {
-    if (!safe) return outcome('precondition');
-    if (run.pending?.action === 'checkout' && !sameRef(obs.ref, run.pending.expectedRef))
-      return outcome('reviewer-ref-conflict');
-    if (obs.session === 'missing') return issue('create');
-    if (obs.session !== 'idle') return outcome('session-unavailable');
-    if (!token(obs.model) || !token(obs.provider)) return outcome('unobserved-model');
-    run.model = obs.model;
-    run.provider = obs.provider;
-    if (run.phase === 'review') {
-      run.originalReviewerRef ??= { name: obs.ref.name, sha: obs.ref.sha };
-      if (obs.ref.sha !== run.sha) {
-        if (!sameRef(obs.ref, run.originalReviewerRef) && !sameRef(obs.ref, run.checkedOutRef)) return outcome('reviewer-ref-conflict');
-        return issue('checkout', { name: null, sha: run.sha });
+  // A backend receipt identifies the effect. Merely observing its target is ambiguous.
+  const p = run.pending;
+  if (obs.effect !== undefined && !validReceipt(obs.effect,p)) return out('invalid-effect-receipt');
+  const status = obs.effect?.status ?? 'unknown';
+  if (p && status !== 'unknown') {
+    if (status === 'applied') {
+      if (p.action === 'create' && obs.session === 'missing') return handoff('session-receipt-conflict');
+      if (p.action === 'checkout') {
+        if (!same(obs.ref,p.target)) return handoff('reviewer-ref-conflict');
+        run.checkedOutRef = p.target;
+        run.withdrawnTarget = null;
       }
+      if (p.action === 'restore') {
+        if (!same(obs.ref,p.target)) return handoff('restore-ref-conflict');
+        run.checkedOutRef = null;
+        run.occupationRef = null;
+      }
+    } else if (obs.effect.reason === 'withdrawn-before-dispatch') {
+      if (p.action === 'checkout') run.withdrawnTarget = p.target;
+      if (p.action === 'send') run.withdrawnSend = true;
+    } else {
+      if (p.action === 'restore') return handoff('restore-' + status);
+      record('effect-' + status,{operationId:p.operationId});
+      return finish('conflict');
     }
-    if (obs.ref.sha !== run.sha || (run.phase === 'correction' && obs.ref.name !== run.branch))
-      return outcome('ref-conflict');
-    const sent = issue('send');
-    if (sent.command) {
-      run.state = 'sent';
-      run.sentRef = { name: obs.ref.name, sha: obs.ref.sha };
-      run.deadline = deadline(obs.now, run.timeouts.ack);
-    }
-    return sent;
+    run.pending = null;
   }
-  if (valid && reply.kind === 'corrected' && reply.newSha !== undefined && reply.newSha !== obs.sha)
-    return outcome('revision-mismatch');
-  const kinds = run.phase === 'review' ? ['approved', 'changes'] : ['corrected'];
-  if (valid && kinds.includes(reply.kind) && token(reply.evidence) && obs.clean === true &&
-      obs.operation === 'none' && obs.ref?.sha === obs.sha && token(obs.provider) && token(obs.model)) {
+  if (run.phase === 'review' && same(obs.ref,run.withdrawnTarget))
+    return handoff('restore-ref-conflict');
+
+  const reply = obs.reply;
+  const correlated = obs.delivery === 'received' && reply?.messageId === run.messageId &&
+    reply.runId === run.runId && reply.sessionId === run.sessionId && reply.cycle === run.cycle &&
+    reply.sha === run.sha && id(reply.id);
+  const duplicate = correlated && (run.lastMessageProcessed === reply.id ||
+    run.evidence.some(e=>e.messageId === run.messageId && e.id === reply.id));
+  const decisionCursor = run.lastMessageProcessed;
+  function consumeReply() {
+    // An authenticated response also establishes delivery of this send.
+    run.pending = null;
+    run.lastMessageProcessed = reply.id;
+    run.withdrawnSend = false;
+    if (reply.kind === 'ack' && run.state === 'sent') {
+      run.state = 'acknowledged';
+      run.deadline = Math.min(run.globalDeadline,now + run.timeouts[run.phase]);
+      return out('acknowledged');
+    }
+    const review = run.phase === 'review';
+    const kindValid = review ? ['approved','changes'].includes(reply.kind) : reply.kind === 'corrected';
+    const revisionValid = review ? reply.newSha === undefined && obs.ref?.sha === run.sha
+      : obs.ref?.name === run.branch && obs.ref.sha === obs.sha &&
+        (reply.newSha === obs.sha || (reply.newSha === undefined && obs.sha === run.sha));
+    if (!kindValid || !id(reply.evidence) || !revisionValid || !ref(obs.ref) ||
+        obs.clean !== true || obs.operation !== 'none' || !id(obs.provider) || !id(obs.model)) {
+      record('reply-rejected',{id:reply.id,reason:!kindValid ? 'invalid-kind' :
+        !id(reply.evidence) ? 'invalid-evidence' : 'invalid-observation'});
+      return out('reply-rejected');
+    }
     run.provider = obs.provider;
     run.model = obs.model;
-    run.lastMessageProcessed = reply.id;
-    run.evidence.push({ sha: run.sha, cycle: run.cycle, kind: reply.kind, ref: reply.evidence,
-      id: reply.id, messageId: run.messageId, provider: run.provider, model: run.model });
-    if (reply.kind === 'approved') run.result = 'approved';
-    else if (reply.kind === 'changes' && run.cycle === run.maxCycles) run.result = 'exhausted';
-    if (run.result) {
-      run.state = run.checkedOutRef ? 'restoring' : 'done';
-      return outcome(run.result);
-    }
-    if (run.phase === 'correction') {
+    record(reply.kind,{id:reply.id,ref:reply.evidence,observedSha:obs.sha,provider:obs.provider,model:obs.model});
+    if (review && obs.sha !== run.sha) return finish('stale');
+    if (reply.kind === 'approved') return finish('approved');
+    if (review && run.cycle === (run.lineage?.firstCycle ?? 1) + run.maxCycles - 1) return finish('exhausted');
+    if (!review) {
       run.sha = obs.sha;
       run.cycle++;
-      run.phase = 'review';
-    } else run.phase = 'correction';
-    address(run);
-    return outcome('next-phase');
+    }
+    address(run, review ? 'correction' : 'review');
+    return out('next-phase');
   }
-  if (obs.now < run.deadline) return outcome('waiting');
-  if (run.state === 'sent' && obs.delivery === 'absent' && sameRef(obs.ref, run.sentRef))
+  if (!run.result && awaiting && correlated && !duplicate) {
+    const consumed = consumeReply();
+    if (consumed.diagnostic !== 'reply-rejected' || decision === undefined) return consumed;
+  }
+
+  if (decision !== undefined && !run.result) {
+    const release = decision?.action === 'release' && decision.reason === 'no-final-response';
+    const deny = decision?.action === 'deny' && decision.reason === 'permission-denied';
+    const close = decision?.action === 'close' && ['global-timeout','owner-stop'].includes(decision.reason);
+    const authority = release ? awaiting && now >= run.deadline :
+      (close && decision.reason === 'global-timeout' ? expired : (deny || close) && allowed(run,decision.action,now));
+    if (!authority || decision.generation !== run.generation || decision.attempt !== run.attempt ||
+        decision.messageId !== run.messageId || decision.lastMessageProcessed !== decisionCursor ||
+        !refs(decision.evidenceRefs)) return out('release-precondition');
+    const drainedAfterRejection = correlated && obs.inboxDrained === true &&
+      run.evidence.some(e=>e.kind === 'reply-rejected' && e.messageId === run.messageId && e.id === reply.id);
+    const absent = (obs.delivery === 'absent' && reply == null) || drainedAfterRejection;
+    if (release && (!free || !absent || run.pending)) return out('release-precondition');
+    const result = deny ? 'denied' : 'aborted';
+    record(result,{reason:decision.reason,evidenceRefs:[...decision.evidenceRefs],session:obs.session,
+      delivery:drainedAfterRejection ? 'drained-after-rejection' : obs.delivery,
+      observedSha:obs.sha,deadline:run.deadline,at:now,generation:run.generation,
+      attempt:run.attempt,lastMessageProcessed:run.lastMessageProcessed});
+    if (!free || run.pending || (awaiting && !absent)) return handoff('reconciliation-required');
+    return finish(result);
+  }
+  const verdictChanged = run.result === 'approved' && obs.sha !== run.sha;
+  if (verdictChanged) run.result = 'stale';
+  if (!run.result && obs.sha !== run.sha) {
+    if (awaiting) {
+      if (expired) return out('global-timeout');
+      return out(now >= run.deadline ? 'timeout' : 'revision-moved');
+    }
+    if (run.pending) return handoff('reconciliation-required');
+    return finish('stale');
+  }
+
+  function issue(action,target = null,sha = run.sha) {
+    const available = obs.session === 'missing' ? ['create','restore'].includes(action) : obs.session === 'idle' && action !== 'create';
+    if (!available || !safe || !allowed(run,action,now,sha)) return out('precondition');
+    if (['send','create'].includes(action) && (!id(obs.provider) || !id(obs.model))) return out('unobserved-model');
+    if (action === 'send' && !id(obs.contentDigest)) return out('missing-content-digest');
+    const retry = run.pending !== null;
+    const generation = retry ? run.generation : run.generation + 1;
+    const command = commandFor(run,obs,action,target,sha,generation);
+    if (action === 'send' && run.withdrawnSend && run.attempt >= 2)
+      return handoff('attempts-exhausted');
+    if (retry) {
+      if (command.fingerprint !== run.pending.fingerprint) return handoff('effect-descriptor-conflict');
+      if (now < run.pending.retryAt) return out('await-reconciliation');
+      if (run.attempt >= 2) return handoff('reconciliation-required');
+    }
+    if (action !== 'restore' && now + run.timeouts.ack > run.globalDeadline)
+      return out('global-window-insufficient');
+    run.generation = generation;
+    run.attempt = retry || run.withdrawnSend ? run.attempt + 1 : 1;
+    run.withdrawnSend = false;
+    const retryAt = now + run.timeouts.ack;
+    run.pending = {action,operationId:command.operationId,fingerprint:command.fingerprint,
+      command:structuredClone(command),target,retryAt};
+    if (action === 'send') {
+      run.state = 'sent';
+      run.provider = obs.provider;
+      run.model = obs.model;
+      run.deadline = retryAt;
+    }
+    return out('dispatch',command);
+  }
+
+  const preparing = ['ready','await-authorization'].includes(run.state);
+  const needsCheckout = run.phase === 'review' && ref(obs.ref) && obs.ref.sha !== run.sha;
+  const missingGrant = preparing && (!allowed(run,'send',now) ||
+    (obs.session === 'missing' && !allowed(run,'create',now)) ||
+    (needsCheckout && (!allowed(run,'checkout',now) || !allowed(run,'restore',now))));
+  if (run.pending && !awaiting) {
+    if (expired || (now >= run.pending.retryAt && run.attempt >= 2)) return handoff('reconciliation-required');
+    if (!same(obs.ref,run.pending.command.expectedRef) || missingGrant || (!free && now >= run.pending.retryAt))
+      return handoff('reconciliation-required');
+    return issue(run.pending.action,run.pending.target,run.pending.command.sha);
+  }
+  if (missingGrant && run.phase === 'correction' && run.checkedOutRef) {
+    address(run,'review');
+    run.resumePhase = 'correction';
+    run.state = 'restoring';
+    return out('compensation-required');
+  }
+  if (run.result || run.state === 'restoring' || (missingGrant && run.phase === 'review')) {
+    if (run.checkedOutRef) {
+      if (!same(obs.ref,run.checkedOutRef)) return handoff('restore-ref-conflict');
+      run.state = 'restoring';
+      if (!run.result) run.resumePhase ??= 'review';
+      if (!allowed(run,'restore',now,run.checkedOutRef.sha) || (expired && (!free || !safe)))
+        return handoff('restore-precondition');
+      return issue('restore',run.occupationRef,run.checkedOutRef.sha);
+    }
+    run.occupationRef = null;
+    if (run.result) {
+      run.state = 'done';
+      if (verdictChanged) return out('stale');
+      return out(obs.reply ? 'late-after-close' : 'complete');
+    }
+    if (run.resumePhase) {
+      address(run,run.resumePhase);
+      run.resumePhase = null;
+      run.state = 'await-authorization';
+      return out('await-authorization');
+    }
+  }
+  if (expired) return out('global-timeout');
+  if (missingGrant) {
+    run.state = 'await-authorization';
+    return out('await-authorization');
+  }
+  if (preparing) {
+    if (obs.session === 'missing') return issue('create');
+    if (!safe || obs.session !== 'idle') return out('precondition');
+    if (run.phase === 'review') {
+      run.originalReviewerRef ??= {...obs.ref};
+      run.occupationRef ??= {...obs.ref};
+      if (!same(obs.ref,run.occupationRef) && !same(obs.ref,run.checkedOutRef)) return handoff('reviewer-ref-conflict');
+      if (needsCheckout) return issue('checkout',{name:null,sha:run.sha});
+    } else if (obs.ref.sha !== run.sha || obs.ref.name !== run.branch) {
+      record('ref-conflict', {observedSha:obs.ref.sha});
+      return finish('conflict');
+    }
     return issue('send');
-  return outcome('timeout');
+  }
+  if (now < run.deadline) return out('waiting');
+  if (run.state === 'sent' && (run.pending || run.withdrawnSend) && obs.delivery === 'absent' && reply == null)
+    return issue('send');
+  return out('timeout');
 }
