@@ -72,6 +72,14 @@ if (command === 'image' && subCommand === 'intake') {
       config,
     });
     if (code) process.exit(code);
+  } else if (command === 'cuvee') {
+    // Núcleo de Cuvée (registro 0009). Como `finops`, toma la cola de argv en crudo.
+    const { runCuveeCli } = await import('../cuvee/cli.mjs');
+    const code = await runCuveeCli(process.argv.slice(3), {
+      cwd: process.cwd(),
+      config,
+    });
+    if (code) process.exit(code);
   } else {
     console.log(`
 🔨 Brix CLI — Vibe Coding Governance OS (v0.1.0)
@@ -110,6 +118,11 @@ Comandos disponibles:
   brix seed validate <escenario> [--target <target> --driver <ruta>]   Valida el escenario contra esquema y driver
   brix seed clean --run <id> --driver <ruta> --target <target>   Borra solo las raíces del manifiesto de esa corrida
   brix seed list           Lista las corridas de sembrado (BRIX_SEED_DIR o ~/.brix/seed-runs)
+  brix cuvee recommend --request <f> --catalog <f> [--snapshot <f>]... [--policy <f>] [--now <ms>]
+                           Recomienda proveedor/agente/modelo/esfuerzo; auto desactivado en v1
+  brix cuvee snapshot --adapter <id> --observed-at <ms> [--input <f>]   Normaliza telemetría
+  brix cuvee simulate --scenarios <f> --catalog <f>   Replay offline y sensibilidad de pesos
+  brix cuvee export --ledger <f> --generated-at <ms>   Export para Crianza/Mirador
 
 Configuración por proyecto: brix.config.json (o .brixrc.json) en la raíz del
 repo donde se invoca brix. Los flags tienen precedencia sobre el archivo.

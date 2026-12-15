@@ -37,7 +37,8 @@
     "finops",
     "seeding",
     "image-intake",
-    "agent-coordination"
+    "agent-coordination",
+    "cuvee"
   ],
   "scripts": {
     "start": "node ./bin/brix.js",
