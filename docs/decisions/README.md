@@ -15,6 +15,7 @@ Registro de las decisiones cuyo efecto recae solo en Brix. Las que afectan a var
 | [0007-consejo-pasa-a-shipped](0007-consejo-pasa-a-shipped.md) | 0007 — El consejo pasa de deprecated a shipped |
 | [0007-seeding-motor](0007-seeding-motor.md) | 0007 — Motor de sembrado en Brix, con el driver de Teyst como primer consumidor |
 | [0008-frontera-blends-brix](0008-frontera-blends-brix.md) | 0008 — Frontera operativa entre Blends y Brix |
+| [0009-cuvee](0009-cuvee.md) | 0009 — Núcleo v1 de Cuvée: optimización de recursos de IA como capacidad de Brix (aceptada) |
 
 Hay dos registros con número `0007`. Ambos se conservan con su nombre y no se renumeran: cambiarlo rompería las referencias del historial. Para citar uno sin ambigüedad, usar el nombre del archivo completo.
 

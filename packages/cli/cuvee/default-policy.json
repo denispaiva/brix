@@ -1,0 +1,58 @@
+{
+  "$comment": "Política embebida de Cuvée v1. Es un default técnico reemplazable por configuración (flag > cuvee.policyPath de brix.config.json > este archivo); los valores de política vigentes pertenecen a Barenboim/Blends (registro 0008). Ponderación aprobada por el Owner el 2026-12-15: capacidad 30, presión/renovación 20, aptitud 20, calidad 15, continuidad 10, disponibilidad/latencia 5. Las 16 categorías semánticas son las indicadas por el Owner; la clase y el esfuerzo de cada una son defaults de esta implementación pendientes de confirmación. independent: true impide que el modelo autor (request.current) se revise a sí mismo.",
+  "version": "cuvee.policy.v1",
+  "provenance": "brix-default-2026-12-15",
+  "weights": {
+    "capacity": 30,
+    "pressure": 20,
+    "fit": 20,
+    "quality": 15,
+    "continuity": 10,
+    "availability": 5
+  },
+  "classOrder": ["economy", "balanced", "frontier"],
+  "effortOrder": ["low", "medium", "high", "xhigh", "max"],
+  "categories": {
+    "feature-development": { "class": "balanced", "effort": "medium" },
+    "ux-ui": { "class": "balanced", "effort": "medium" },
+    "bug-fix": { "class": "balanced", "effort": "medium" },
+    "research": { "class": "balanced", "effort": "medium" },
+    "architecture": { "class": "frontier", "effort": "high" },
+    "refactoring": { "class": "balanced", "effort": "medium" },
+    "independent-review": { "class": "frontier", "effort": "high", "independent": true },
+    "security": { "class": "frontier", "effort": "high" },
+    "testing": { "class": "economy", "effort": "medium" },
+    "documentation": { "class": "economy", "effort": "low" },
+    "ci-cd": { "class": "balanced", "effort": "medium" },
+    "finops": { "class": "balanced", "effort": "medium" },
+    "housekeeping": { "class": "economy", "effort": "low" },
+    "data-analysis": { "class": "balanced", "effort": "medium" },
+    "infrastructure-operations": { "class": "frontier", "effort": "high" },
+    "agent-coordination": { "class": "balanced", "effort": "medium" }
+  },
+  "floors": {
+    "risk": { "P0": "balanced", "P1": "economy", "P2": "economy" },
+    "sensitive": "balanced",
+    "signals": {
+      "security": "frontier",
+      "destructive": "frontier",
+      "irreversible": "frontier",
+      "ambiguity": "frontier",
+      "multi-system": "frontier",
+      "no-contract": "frontier",
+      "result-is-decision": "frontier"
+    },
+    "minEffort": { "P0": "high" }
+  },
+  "elevationReasons": [
+    "two-equivalent-failures",
+    "contract-ambiguity",
+    "higher-criticality",
+    "rework-exceeds-savings"
+  ],
+  "capacity": { "exhaustedAtPercent": 100 },
+  "confidence": { "high": 0.8, "medium": 0.5 },
+  "maxIncrementalUsd": 0,
+  "allowPayPerToken": false,
+  "fallback": { "maxFailures": 2 }
+}

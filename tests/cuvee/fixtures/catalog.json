@@ -1,0 +1,147 @@
+{
+  "version": "cuvee.catalog.v1",
+  "provenance": {
+    "source": "fixture",
+    "declaredBy": "brix-tests",
+    "note": "Fixture identificado para pruebas offline. No es el catálogo contratado de ningún consumidor; costos relativos y latencias son valores sintéticos."
+  },
+  "candidates": [
+    {
+      "id": "claude-opus",
+      "provider": "anthropic",
+      "agent": "claude-code",
+      "model": "claude-opus-5-5",
+      "class": "frontier",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "costBasis": "subscription-included",
+      "incrementalUsd": 0,
+      "relativeCost": 4,
+      "allowsPrivateData": true,
+      "permissions": [
+        "read",
+        "write",
+        "shell"
+      ],
+      "latency": "medium",
+      "selectable": true
+    },
+    {
+      "id": "claude-sonnet",
+      "provider": "anthropic",
+      "agent": "claude-code",
+      "model": "claude-sonnet-5-5",
+      "class": "balanced",
+      "efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "costBasis": "subscription-included",
+      "incrementalUsd": 0,
+      "relativeCost": 1,
+      "allowsPrivateData": true,
+      "permissions": [
+        "read",
+        "write",
+        "shell"
+      ],
+      "latency": "fast",
+      "selectable": true
+    },
+    {
+      "id": "claude-haiku",
+      "provider": "anthropic",
+      "agent": "claude-code",
+      "model": "claude-haiku-5-5",
+      "class": "economy",
+      "efforts": [
+        "low",
+        "medium"
+      ],
+      "costBasis": "subscription-included",
+      "incrementalUsd": 0,
+      "relativeCost": 0.5,
+      "allowsPrivateData": true,
+      "permissions": [
+        "read",
+        "write",
+        "shell"
+      ],
+      "latency": "fast",
+      "selectable": true
+    },
+    {
+      "id": "codex-astra",
+      "provider": "openai",
+      "agent": "codex",
+      "model": "gpt-6.2-astra",
+      "class": "frontier",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "costBasis": "subscription-included",
+      "incrementalUsd": 0,
+      "relativeCost": null,
+      "allowsPrivateData": false,
+      "permissions": [
+        "read",
+        "write",
+        "shell"
+      ],
+      "latency": "medium",
+      "selectable": true
+    },
+    {
+      "id": "codex-luna",
+      "provider": "openai",
+      "agent": "codex",
+      "model": "gpt-6-luna",
+      "class": "economy",
+      "efforts": [
+        "low",
+        "medium"
+      ],
+      "costBasis": "subscription-included",
+      "incrementalUsd": 0,
+      "relativeCost": null,
+      "allowsPrivateData": false,
+      "permissions": [
+        "read",
+        "write"
+      ],
+      "latency": "fast",
+      "selectable": true
+    },
+    {
+      "id": "api-metered",
+      "provider": "anthropic",
+      "agent": "api",
+      "model": "claude-sonnet-5-5",
+      "class": "balanced",
+      "efforts": [
+        "medium"
+      ],
+      "costBasis": "pay-per-token",
+      "incrementalUsd": null,
+      "relativeCost": 1,
+      "allowsPrivateData": true,
+      "permissions": [
+        "read",
+        "write",
+        "shell",
+        "network"
+      ],
+      "latency": "fast",
+      "selectable": true
+    }
+  ]
+}

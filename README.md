@@ -35,6 +35,8 @@ Brix es el núcleo de capacidades técnicas de VCX, según VCX-D029. La denomina
 
 El [contrato agent-coordination.v1](docs/agent-coordination.md) coordina mensajes y revisiones por SHA mediante un núcleo ESM puro y un driver explícito del consumidor.
 
+[Cuvée](docs/cuvee.md) recomienda proveedor, agente, modelo y esfuerzo para una tarea a partir de telemetría con procedencia y estados explícitos, un catálogo y una política. Aplica compuertas de seguridad, privacidad, permisos y costo antes del puntaje. Es un núcleo puro sin efectos y con `auto` desactivado; Barenboim conserva la política y la orquestación ([0009](docs/decisions/0009-cuvee.md), aceptada; sin producción ni `auto`).
+
 La [capacidad de preparación de ideas](docs/idea-intake.md) documenta el requisito `/idea <texto o archivo>`: aplicar una plantilla, invocar preguntas asesinas y producir un Markdown revisable. Aún no está implementada y no equivale al generador de especificaciones `brix idea` del sistema existente.
 
 Las [interfaces de comandos](docs/commands.md) fijan `brix idea` = `/idea` y `brix council` = `/council`, con ayuda para completar parámetros. Son capacidades objetivo compartidas entre CLI y conversación; Blends coordina su uso dentro del recorrido. Las skills propias viven en `.agents/skills/`, la carpeta del estándar abierto que Codex descubre; `.claude/skills` es un symlink de directorio a esa carpeta para Claude Code, que no lee `.agents/skills`. Se descubren solo desde este directorio, y otro consumidor las copia con su procedencia, según VCX-D033.
@@ -82,6 +84,10 @@ npm install --global ./packages/cli
 | `brix seed validate <escenario> [--target <target> --driver <ruta>]`        | Valida el escenario contra el esquema y, con driver, contra el contrato del target.          |
 | `brix seed clean --run <id> --driver <ruta> --target <target>`              | Borra solo las raíces del manifiesto de esa corrida.                                         |
 | `brix seed list`                                                            | Lista las corridas de sembrado (`BRIX_SEED_DIR` o `~/.brix/seed-runs`).                      |
+| `brix cuvee recommend --request <f> --catalog <f> [--snapshot <f>]...`       | Recomendación explicable de proveedor, agente, modelo y esfuerzo; `auto` desactivado. Ver [Cuvée](docs/cuvee.md). |
+| `brix cuvee snapshot --adapter <id> --observed-at <ms> [--input <f>]`       | Normaliza telemetría con un adaptador explícito; lo no soportado queda `unavailable`.        |
+| `brix cuvee simulate --scenarios <f> --catalog <f>`                         | Replay offline: expectativas, invariantes y sensibilidad de pesos.                          |
+| `brix cuvee export --ledger <f> --generated-at <ms>`                        | Export `cuvee.export.v1` para Crianza y Mirador.                                             |
 
 ### Flags
 
@@ -235,6 +241,8 @@ packages/cli/
   finops/                      validación y agregación de billing ledgers
   seeding/                     motor de escenarios de datos de prueba
   image-intake/                motor, renderer, caché y drivers explícitos de imagen
+  agent-coordination/          planificador puro agent-coordination.v1
+  cuvee/                       contratos, adaptadores, motor, registro y simulación de Cuvée
 tests/                         pruebas de los motores y del cableado del CLI
 docs/decisions/                registros de decisión de Brix
 ```
