@@ -4,12 +4,16 @@ import path from 'node:path';
 import { CONTEXT_STAGES } from './contract.mjs';
 import { intakeImage } from './engine.mjs';
 import { ImageIntakeError } from './errors.mjs';
-import { renderImageIntakeMarkdown } from './render.mjs';
+import {
+  renderImageIntakeCompactMarkdown,
+  renderImageIntakeMarkdown,
+} from './render.mjs';
 
 const VALUE_FLAGS = new Set([
   'input',
   'purpose',
   'driver',
+  'driver-sha256',
   'fields',
   'driver-config',
   'secret',
@@ -76,12 +80,17 @@ export function parseImageIntakeArgs(argv, env = process.env) {
   const inputPath = single(flags, 'input');
   const purpose = single(flags, 'purpose');
   const driverPath = single(flags, 'driver');
+  const expectedDriverSha256 = single(flags, 'driver-sha256');
   for (const [name, value] of [
     ['input', inputPath],
     ['purpose', purpose],
     ['driver', driverPath],
+    ['driver-sha256', expectedDriverSha256],
   ]) {
     if (value === null) throw invocationError(`Missing required option: --${name}`);
+  }
+  if (!/^[a-f0-9]{64}$/.test(expectedDriverSha256)) {
+    throw invocationError('--driver-sha256 must be a lowercase SHA-256 hex value');
   }
 
   const contextStage = single(flags, 'context-stage', 'unknown');
@@ -91,8 +100,8 @@ export function parseImageIntakeArgs(argv, env = process.env) {
     );
   }
   const format = single(flags, 'format', 'markdown');
-  if (!['markdown', 'json'].includes(format)) {
-    throw invocationError('--format must be markdown or json');
+  if (!['markdown', 'compact', 'json'].includes(format)) {
+    throw invocationError('--format must be markdown, compact or json');
   }
 
   const fieldsValue = single(flags, 'fields', '');
@@ -139,6 +148,7 @@ export function parseImageIntakeArgs(argv, env = process.env) {
     inputPath,
     purpose,
     driverPath,
+    expectedDriverSha256,
     fields,
     driverConfigPath: single(flags, 'driver-config'),
     secrets,
@@ -207,6 +217,7 @@ export async function runImageIntakeCli(
         purpose: parsed.purpose,
         fields: parsed.fields,
         driverPath: parsed.driverPath,
+        expectedDriverSha256: parsed.expectedDriverSha256,
         driverConfig,
         secrets: parsed.secrets,
         secretBindingNames: parsed.secretBindingNames,
@@ -220,7 +231,9 @@ export async function runImageIntakeCli(
 
     const output = parsed.format === 'json'
       ? `${JSON.stringify(result, null, 2)}\n`
-      : renderImageIntakeMarkdown(result);
+      : parsed.format === 'compact'
+        ? renderImageIntakeCompactMarkdown(result)
+        : renderImageIntakeMarkdown(result);
     if (parsed.outPath === null) stdout(output.trimEnd());
     else await writeOutput(cwd, parsed.outPath, output);
 

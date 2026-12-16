@@ -1,4 +1,5 @@
-import { open } from 'node:fs/promises';
+import { open, readFile, realpath } from 'node:fs/promises';
+import { registerHooks } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -29,6 +30,7 @@ const SAFE_DRIVER_ERRORS = new Map([
   ['macos_vision_input_unreadable', 'macOS Vision could not read the supplied image bytes'],
   ['macos_vision_failed', 'macOS Vision extraction failed'],
 ]);
+const DRIVER_IMPORTS = new Map();
 
 function throwIfAborted(signal) {
   if (signal.aborted) {
@@ -201,10 +203,51 @@ async function readInput(inputPath, openImpl = open) {
   }
 }
 
-async function loadDriver(driverPath) {
+async function loadDriver(
+  driverPath,
+  driverSha256,
+  driverBytes,
+  registerHooksImpl,
+) {
+  const moduleUrl = pathToFileURL(driverPath);
+  moduleUrl.searchParams.set('sha256', driverSha256);
+  const moduleHref = moduleUrl.href;
+  let importPromise = DRIVER_IMPORTS.get(moduleHref);
+  if (importPromise === undefined) {
+    importPromise = importSnapshot();
+    DRIVER_IMPORTS.set(moduleHref, importPromise);
+  }
+
+  async function importSnapshot() {
+    let hooks = registerHooksImpl({
+      load(url, context, nextLoad) {
+        if (url === moduleHref) {
+          deregister();
+          return {
+            format: 'module',
+            source: driverBytes,
+            shortCircuit: true,
+          };
+        }
+        return nextLoad(url, context);
+      },
+    });
+    function deregister() {
+      if (hooks !== null) {
+        hooks.deregister();
+        hooks = null;
+      }
+    }
+    try {
+      return await import(moduleHref);
+    } finally {
+      deregister();
+    }
+  }
+
   let module;
   try {
-    module = await import(pathToFileURL(driverPath).href);
+    module = await importPromise;
   } catch {
     throw new ImageIntakeError(
       'driver_unavailable',
@@ -215,6 +258,37 @@ async function loadDriver(driverPath) {
     return validateDriverModule(module);
   } catch (error) {
     throw publicError(error, 'driver_invalid', 'Image driver contract is invalid');
+  }
+}
+
+async function fingerprintDriver(driverPath, expectedSha256, readDriver) {
+  let bytes;
+  try {
+    bytes = await readDriver(driverPath);
+  } catch {
+    throw new ImageIntakeError(
+      'driver_unavailable',
+      `Cannot read image driver: ${driverPath}`,
+    );
+  }
+  const sha256 = sha256Hex(bytes);
+  if (expectedSha256 !== null && sha256 !== expectedSha256) {
+    throw new ImageIntakeError(
+      'driver_integrity_mismatch',
+      'Image driver does not match the reviewed SHA-256',
+    );
+  }
+  return { bytes, sha256 };
+}
+
+async function canonicalizeDriverPath(driverPath) {
+  try {
+    return await realpath(driverPath);
+  } catch {
+    throw new ImageIntakeError(
+      'driver_unavailable',
+      `Cannot resolve image driver: ${driverPath}`,
+    );
   }
 }
 
@@ -244,6 +318,7 @@ async function executeIntake(options, deps, signal) {
     secretBindingNames = {},
     contextStage = 'unknown',
     allowNetwork = false,
+    expectedDriverSha256,
     maxWaitMs,
     cacheDir = null,
   } = options;
@@ -252,6 +327,16 @@ async function executeIntake(options, deps, signal) {
   requirePath(inputPath, 'inputPath');
   requirePath(driverPath, 'driverPath');
   if (cacheDir !== null) requirePath(cacheDir, 'cacheDir');
+  if (
+    typeof expectedDriverSha256 !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(expectedDriverSha256)
+  ) {
+    throw new ImageIntakeError(
+      'invalid_request',
+      'expectedDriverSha256 must be a lowercase SHA-256 hex value',
+      { exitCode: 2 },
+    );
+  }
   requirePlainObject(driverConfig, 'driverConfig');
   validateSecretBindings(secrets, secretBindingNames);
   if (typeof allowNetwork !== 'boolean') {
@@ -289,7 +374,19 @@ async function executeIntake(options, deps, signal) {
     );
   }
 
-  const driver = await loadDriver(resolvedDriverPath);
+  const canonicalDriverPath = await canonicalizeDriverPath(resolvedDriverPath);
+  const { bytes: driverBytes, sha256: driverSha256 } = await fingerprintDriver(
+    canonicalDriverPath,
+    expectedDriverSha256,
+    deps.readDriver ?? readFile,
+  );
+  throwIfAborted(signal);
+  const driver = await loadDriver(
+    canonicalDriverPath,
+    driverSha256,
+    driverBytes,
+    deps.registerHooks ?? registerHooks,
+  );
   throwIfAborted(signal);
   if (!driver.formats.includes(mime)) {
     throw new ImageIntakeError(
@@ -305,7 +402,11 @@ async function executeIntake(options, deps, signal) {
     sourceSha256,
     purpose: request.purpose,
     fields: request.fields,
-    driver: { id: driver.id, version: driver.version },
+    driver: {
+      id: driver.id,
+      version: driver.version,
+      sha256: driverSha256,
+    },
     driverConfig,
     secretBindingNames,
   });
@@ -398,6 +499,7 @@ async function executeIntake(options, deps, signal) {
       driver: {
         id: driver.id,
         version: driver.version,
+        sha256: driverSha256,
         effects: { ...driver.effects },
       },
       method: extraction.method,

@@ -11,4 +11,8 @@
   The bundled macOS Vision driver is optional and explicitly selected; other
   consumer drivers may declare their own dependencies and permissions.
 - Limits: the skill does not discover attachments or drivers, intercept host
-  uploads, prove token savings, or turn extracted text into authority.
+  uploads, prove token savings, or turn extracted text into authority. The
+  required SHA-256 pins only the driver entry module; review of imports remains
+  tied to the selected repository revision, and no in-process driver is
+  sandboxed. Schema 1.1.0 makes the text-only macOS driver report
+  indeterminate coverage instead of claiming completeness.

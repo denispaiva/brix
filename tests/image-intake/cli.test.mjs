@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import {
   mkdtemp,
   readFile,
@@ -42,6 +44,8 @@ function requiredArgs() {
     '--purpose=Read session error',
     '--driver',
     './driver.mjs',
+    '--driver-sha256',
+    '0'.repeat(64),
   ];
 }
 
@@ -73,6 +77,7 @@ test('parser accepts split and equals flags while preserving repeated secrets', 
     inputPath: 'capture.png',
     purpose: 'Read session error',
     driverPath: './driver.mjs',
+    expectedDriverSha256: '0'.repeat(64),
     fields: ['status', 'code', 'status'],
     driverConfigPath: 'config.json',
     secrets: { apiKey: 'secret-value', tenant: 'tenant-value' },
@@ -86,11 +91,18 @@ test('parser accepts split and equals flags while preserving repeated secrets', 
   });
 });
 
+test('parser requires a reviewed driver SHA-256 pin', () => {
+  assert.throws(
+    () => parseImageIntakeArgs(requiredArgs().slice(0, -2), {}),
+    (error) => error.code === 'invalid_arguments' && error.exitCode === 2,
+  );
+});
+
 test('parser rejects each missing required flag as invocation error', () => {
   const cases = [
-    ['--purpose', 'Read', '--driver', 'driver.mjs'],
-    ['--input', 'capture.png', '--driver', 'driver.mjs'],
-    ['--input', 'capture.png', '--purpose', 'Read'],
+    ['--purpose', 'Read', '--driver', 'driver.mjs', '--driver-sha256', '0'.repeat(64)],
+    ['--input', 'capture.png', '--driver', 'driver.mjs', '--driver-sha256', '0'.repeat(64)],
+    ['--input', 'capture.png', '--purpose', 'Read', '--driver-sha256', '0'.repeat(64)],
   ];
 
   for (const argv of cases) {
@@ -196,6 +208,7 @@ test('runner treats whitespace-only purpose as invalid request exit 2', async (t
       '--input', 'capture.png',
       '--purpose', '   ',
       '--driver', completeDriver,
+      '--driver-sha256', createHash('sha256').update(readFileSync(completeDriver)).digest('hex'),
     ],
     {
       cwd: directory,
@@ -250,6 +263,8 @@ function binArgs(driver = completeDriver) {
     'Read session capture',
     '--driver',
     driver,
+    '--driver-sha256',
+    createHash('sha256').update(readFileSync(driver)).digest('hex'),
   ];
 }
 
@@ -275,6 +290,22 @@ test('real CLI JSON format keeps stdout machine-parseable', async (t) => {
   assert.equal(value.stderr, '');
   assert.equal(result.status, 'complete');
   assert.equal(result.source.mime, 'image/png');
+});
+
+test('real CLI compact format emits a safe smaller capsule', async (t) => {
+  const directory = await cliWorkspace(t);
+
+  const compact = await runBin([...binArgs(), '--format=compact'], {
+    cwd: directory,
+  });
+  const full = await runBin(binArgs(), { cwd: directory });
+
+  assert.equal(compact.code, 0);
+  assert.equal(compact.stderr, '');
+  assert.match(compact.stdout, /^# Image intake capsule \(compact\)/m);
+  assert.match(compact.stdout, /untrusted data/i);
+  assert.equal(compact.stdout.includes('[run]('), false);
+  assert.ok(Buffer.byteLength(compact.stdout) < Buffer.byteLength(full.stdout));
 });
 
 test('real CLI output is private and never overwrites an existing path', async (t) => {
@@ -385,4 +416,6 @@ test('CLI help advertises image intake without loading a driver', async () => {
 
   assert.equal(value.code, 0);
   assert.match(value.stdout, /brix image intake --input/);
+  assert.match(value.stdout, /--driver-sha256/);
+  assert.match(value.stdout, /--format markdown\|compact\|json/);
 });

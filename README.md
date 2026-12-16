@@ -72,7 +72,7 @@ npm install --global ./packages/cli
 
 | Comando                                                                     | Qué hace                                                                                     |
 | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `brix image intake --input <imagen> --purpose <texto> --driver <ruta>`      | Convierte una imagen local en resultado canónico y cápsula Markdown mediante un driver explícito. |
+| `brix image intake --input <imagen> --purpose <texto> --driver <ruta> --driver-sha256 <sha>` | Convierte una imagen local en resultado canónico y cápsula mediante un driver explícito y fijado. |
 | `brix tool score evaluate --input <archivo>`                                | Evidencia real → score, borrador `pending`.                                                  |
 | `brix tool score decide --id <candidato> --status <estado> --by "<nombre>"` | Registra la decisión humana sobre una evaluación pendiente.                                  |
 | `brix idea <archivo.md>`                                                    | Convierte notas informales en un `SPEC.md` ejecutable.                                       |
@@ -94,11 +94,12 @@ npm install --global ./packages/cli
 | Comando               | Flag                                          | Efecto                                                               |
 | --------------------- | --------------------------------------------- | -------------------------------------------------------------------- |
 | `image intake`        | `--input / --purpose / --driver`               | Ruta local, propósito y módulo de driver; los tres son obligatorios. |
+| `image intake`        | `--driver-sha256 <sha>`                         | SHA-256 minúsculo obligatorio del módulo de entrada revisado.        |
 | `image intake`        | `--fields <a,b,c>`                             | Campos cerrados solicitados al driver.                               |
 | `image intake`        | `--driver-config <json>`                       | Configuración no secreta explícita; participa en la identidad.       |
 | `image intake`        | `--secret <nombre=VARIABLE>`                   | Binding repetible a un secreto del entorno; el valor no se persiste. |
 | `image intake`        | `--context-stage <etapa>`                      | `pre_attach`, `post_attach` o `unknown`; nunca se infiere.           |
-| `image intake`        | `--format markdown|json` / `--out <ruta>`      | Markdown por defecto o JSON; `--out` crea sin sobrescribir.          |
+| `image intake`        | `--format markdown|compact|json` / `--out <ruta>` | Markdown completo por defecto, cápsula compacta o JSON; `--out` crea sin sobrescribir. |
 | `image intake`        | `--cache-dir <ruta>`                           | Reutiliza únicamente resultados completos con identidad exacta.     |
 | `image intake`        | `--allow-network` / `--max-wait <segundos>`    | Autoriza red declarada por el driver y limita la operación.          |
 | `tool score evaluate` | `--input <archivo>`                           | Archivo de evidencia a evaluar (obligatorio).                        |
@@ -131,16 +132,23 @@ Los flags aceptan tanto `--flag valor` como `--flag=valor`.
 
 `brix image intake` recibe una ruta local y un driver elegido explícitamente;
 no busca adjuntos, OCR, MarkItDown, Tesseract ni instalaciones en el sistema.
+También exige el SHA-256 del módulo de entrada revisado: un cambio de bytes
+falla antes de importarlo y el hash real participa en la identidad de cache.
 Por defecto escribe la cápsula Markdown en `stdout` y no persiste nada:
 
 ```bash
+BRIX_IMAGE_DRIVER=./packages/cli/image-intake/drivers/macos-vision.mjs
+BRIX_IMAGE_DRIVER_SHA=$(shasum -a 256 "$BRIX_IMAGE_DRIVER" | awk '{print $1}')
+
 node packages/cli/bin/brix.js image intake \
   --input ./captura.png \
   --purpose 'extraer el código y el estado del error' \
   --fields code,status \
-  --driver ./packages/cli/image-intake/drivers/macos-vision.mjs \
+  --driver "$BRIX_IMAGE_DRIVER" \
+  --driver-sha256 "$BRIX_IMAGE_DRIVER_SHA" \
   --driver-config ./vision-config.json \
-  --context-stage unknown
+  --context-stage unknown \
+  --format compact
 ```
 
 El driver de referencia usa Vision mediante Swift en macOS, no usa red y
@@ -150,10 +158,28 @@ pueden usar servicios remotos, pero deben declarar red y la invocación debe
 agregar `--allow-network`; una credencial se entrega por referencia, por
 ejemplo `--secret apiKey=OCR_API_KEY`, nunca como valor en el comando.
 
-Usá `--format json` para el resultado canónico, `--out <ruta>` para crear una
-salida privada sin sobrescribir, y `--cache-dir <ruta>` para reutilizar solo
-extracciones `complete`. El contenido OCR se conserva como dato no confiable,
-con inferencias, incertidumbres y regiones omitidas explícitas.
+Usá `--format compact` para reducir el overhead del Markdown sin retirar
+estado, campos, bloques, hechos visuales, cobertura, advertencias o regiones
+omitidas; `--format json` expone el resultado canónico. `--out <ruta>` crea una
+salida privada sin sobrescribir, y `--cache-dir <ruta>` reutiliza solo
+extracciones `complete`. El contenido se conserva como dato no confiable.
+En la cápsula compacta, una región es `[x,y,w,h]`; cada campo usa
+`[state,value,region,providerConfidence]`, cada bloque de texto
+`[state,text,region,providerConfidence]`, cada hecho visual
+`[state,fact,region]` y cada omisión `[reason,relevant,region]`. Las coordenadas
+se redondean a cuatro decimales solo en esta vista; el JSON canónico conserva
+los valores del driver.
+
+El driver de referencia es OCR solo de texto. Vision no informa qué contenido
+omitió, por lo que desde el schema `1.1.0` devuelve cobertura `indeterminate`,
+los campos solicitados como indeterminados y estado canónico `partial`, aun si
+reconoció texto. Esto evita presentar recall desconocido como completo; también
+impide reutilizar ese resultado mediante el cache de completos.
+
+`--driver-sha256` fija únicamente el módulo de entrada. La revisión de un driver
+incluye además su revisión Git y sus imports: el hash no es una sandbox ni
+impide que un módulo revisado use la autoridad del proceso. Drivers externos o
+remotos requieren una revisión propia antes de obtener ese hash.
 
 La optimización de la primera llamada ocurre únicamente si el host invoca
 Brix antes de construir contexto y sustituye la imagen por la cápsula. La CLI

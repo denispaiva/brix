@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -194,10 +195,10 @@ test('adapter invokes xcrun without shell and converts Swift observations', asyn
   });
   assert.equal(extraction.method, 'ocr_local');
   assert.deepEqual(extraction.coverage, {
-    status: 'complete',
+    status: 'indeterminate',
     truncated: false,
     timedOut: false,
-    indeterminateFields: [],
+    indeterminateFields: ['code', 'status'],
   });
   assert.deepEqual(extraction.metrics, {
     width: 1200,
@@ -205,6 +206,41 @@ test('adapter invokes xcrun without shell and converts Swift observations', asyn
     bytesProcessed: 11,
     durationMs: 14,
   });
+});
+
+test('adapter marks OCR coverage indeterminate because missed content is unobservable', async () => {
+  const process = spawnFixture({
+    stdout: JSON.stringify({
+      width: 1200,
+      height: 800,
+      durationMs: 14,
+      blocks: [
+        {
+          text: 'VISIBLE HEADING',
+          confidence: 0.99,
+          region: { x: 0.1, y: 0.1, w: 0.5, h: 0.1 },
+        },
+      ],
+    }),
+  });
+  const driver = createMacOSVisionDriver({
+    platform: 'darwin',
+    spawnImpl: process.spawnImpl,
+  });
+
+  const extraction = await driver.extract(request(), {
+    signal: new AbortController().signal,
+  });
+
+  assert.deepEqual(extraction.coverage, {
+    status: 'indeterminate',
+    truncated: false,
+    timedOut: false,
+    indeterminateFields: ['code', 'status'],
+  });
+  assert.deepEqual(extraction.warnings, [
+    'Text-only OCR cannot prove that all relevant text or visual facts were processed',
+  ]);
 });
 
 test('adapter rejects non-macOS before spawning', async () => {
@@ -354,14 +390,20 @@ test('macOS Vision extracts the synthetic session text through the engine', asyn
     inputPath,
     purpose: 'Read the synthetic session capture',
     driverPath: realDriverPath,
+    expectedDriverSha256: createHash('sha256')
+      .update(await readFile(realDriverPath))
+      .digest('hex'),
     driverConfig: { languages: ['en-US'] },
     maxWaitMs: 60_000,
   });
   const text = result.textBlocks.map((block) => block.text).join(' ').toUpperCase();
 
-  assert.equal(result.status, 'complete');
+  assert.equal(result.status, 'partial');
   assert.equal(result.method, 'ocr_local');
   assert.deepEqual(result.driver.effects, { network: false, writes: false });
+  assert.deepEqual(result.warnings, [
+    'Text-only OCR cannot prove that all relevant text or visual facts were processed',
+  ]);
   for (const token of ['BRIX', 'SESSION', 'IMAGE', '42']) {
     assert.match(text, new RegExp(token));
   }

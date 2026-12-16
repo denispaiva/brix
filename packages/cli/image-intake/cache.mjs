@@ -121,11 +121,12 @@ function validateCompleteResult(result) {
   stableJson(result.request.secretBindingNames);
 
   if (
-    !exactKeys(result.driver, ['id', 'version', 'effects']) ||
+    !exactKeys(result.driver, ['id', 'version', 'sha256', 'effects']) ||
     typeof result.driver.id !== 'string' ||
     result.driver.id.length === 0 ||
     typeof result.driver.version !== 'string' ||
     result.driver.version.length === 0 ||
+    !/^[a-f0-9]{64}$/.test(result.driver.sha256) ||
     !exactKeys(result.driver.effects, ['network', 'writes']) ||
     typeof result.driver.effects.network !== 'boolean' ||
     result.driver.effects.writes !== false
@@ -138,7 +139,11 @@ function validateCompleteResult(result) {
     sourceSha256: result.source.sha256,
     purpose: result.request.purpose,
     fields: result.request.fields,
-    driver: { id: result.driver.id, version: result.driver.version },
+    driver: {
+      id: result.driver.id,
+      version: result.driver.version,
+      sha256: result.driver.sha256,
+    },
     driverConfig: result.request.driverConfig,
     secretBindingNames: result.request.secretBindingNames,
   });
